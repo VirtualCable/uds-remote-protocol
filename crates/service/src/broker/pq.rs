@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+//          Andres Schumann, aschumann at virtualcable dot es
 
 //! Pq (broker) provider: the service validates each presented ticket
 //! against the UDS broker and receives the session grant.
@@ -12,12 +13,12 @@
 //! the tunnel ticket contract (plan §18.39):
 //!
 //! - Request: `{ticket, command, ip, kem_kyber_key?}` where the ticket
-//!   authenticates the connection and `kem_kyber_key` is our ephemeral ML-KEM-768 public
+//!   authenticates the connection and `kem_kyber_key` is our ephemeral ML-KEM-1024 public
 //!   key (base64). `command` is `start` (validate + consume the ticket) or
 //!   `stop` (session-ended notification, best effort).
 //! - `start` response: the actor REST envelope (`{"result": ..., "error"?
 //!   ...}`) wrapping a KEM-encrypted dict `{algorithm, ciphertext, data}`.
-//!   `ciphertext` is the base64 ML-KEM-768 encapsulation against our public
+//!   `ciphertext` is the base64 ML-KEM-1024 encapsulation against our public
 //!   key; `data` is the base64 AES-256-GCM payload encrypted with
 //!   HKDF-SHA256(salt = ticket, ikm = KEM shared secret,
 //!   info = "openuds-ticket-crypt") — key at okm[0..32], nonce at
@@ -33,8 +34,8 @@ use aes_gcm::aead::{Aead as _, KeyInit as _};
 use anyhow::{Context as _, Result, bail};
 use base64::{Engine as _, engine::general_purpose};
 use hkdf::Hkdf;
-use libcrux_ml_kem::mlkem768::{
-    MlKem768Ciphertext, MlKem768PrivateKey, decapsulate, generate_key_pair,
+use libcrux_ml_kem::mlkem1024::{
+    MlKem1024Ciphertext, MlKem1024PrivateKey, decapsulate, generate_key_pair,
 };
 use sha2::Sha256;
 use tracing::warn;
@@ -42,11 +43,15 @@ use tracing::warn;
 use super::payload::TicketPayload;
 use super::{ConnectionProvider, SessionGrant, SessionStats};
 
-// ML-KEM-768 sizes (libcrux-ml-kem 0.0.11).
-const KEM_PUBLIC_KEY_SIZE: usize = 1184;
-const KEM_PRIVATE_KEY_SIZE: usize = 2400;
-const KEM_CIPHERTEXT_SIZE: usize = 1088;
+// ML-KEM-1024 sizes (FIPS 203; libcrux-ml-kem 0.0.11).
+const KEM_PUBLIC_KEY_SIZE: usize = 1568;
+const KEM_PRIVATE_KEY_SIZE: usize = 3168;
+const KEM_CIPHERTEXT_SIZE: usize = 1568;
 const KEM_KEY_GENERATION_SEED_SIZE: usize = libcrux_ml_kem::KEY_GENERATION_SEED_SIZE;
+
+/// Suite tag of the broker's KEM-encrypted dicts (`CryptoManager.encrypted_dict`).
+/// Must match the broker's `TICKET_SUITE` byte for byte; other tags are rejected.
+const TICKET_SUITE: &str = "MLKEM1024-AES-256-GCM";
 
 /// HKDF info string for the ticket-response payload cipher. Part of the
 /// wire contract with the broker (`CryptoManager.encrypted_dict`).
@@ -63,10 +68,9 @@ pub struct PqProvider {
 /// KEM-encrypted response envelope payload (`CryptoManager.encrypted_dict`).
 #[derive(serde::Deserialize)]
 struct EncryptedTicketResponse {
-    /// Cipher suite tag (informational; we only speak ML-KEM-768+AES-GCM).
-    #[allow(dead_code)]
+    /// Cipher suite tag, validated against [`TICKET_SUITE`] before decrypting.
     algorithm: String,
-    /// Base64 ML-KEM-768 ciphertext (encapsulated shared secret).
+    /// Base64 ML-KEM-1024 ciphertext (encapsulated shared secret).
     ciphertext: String,
     /// Base64 AES-256-GCM encrypted JSON payload.
     data: String,
@@ -177,13 +181,17 @@ impl PqProvider {
         ticket: &str,
         encrypted: &EncryptedTicketResponse,
     ) -> Result<BrokerTicketResponse> {
+        anyhow::ensure!(
+            encrypted.algorithm == TICKET_SUITE,
+            "unsupported ticket suite"
+        );
         let kem_ciphertext: [u8; KEM_CIPHERTEXT_SIZE] = general_purpose::STANDARD
             .decode(&encrypted.ciphertext)
             .context("decoding the KEM ciphertext")?
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid KEM ciphertext size"))?;
-        let private_key = MlKem768PrivateKey::from(kem_private_key);
-        let ciphertext = MlKem768Ciphertext::from(&kem_ciphertext);
+        let private_key = MlKem1024PrivateKey::from(kem_private_key);
+        let ciphertext = MlKem1024Ciphertext::from(&kem_ciphertext);
         // Decapsulation always succeeds (implicit rejection); a tampered
         // ciphertext simply yields a wrong secret and the AES-GCM below
         // fails authentication.
@@ -217,7 +225,7 @@ impl ConnectionProvider for PqProvider {
                 && ticket.bytes().all(|b| b.is_ascii_alphanumeric()),
             "not a broker ticket (standalone ticket in pq mode?)"
         );
-        // A fresh ML-KEM-768 keypair per request: the public key is only
+        // A fresh ML-KEM-1024 keypair per request: the public key is only
         // useful for this one exchange, and no long-lived private key ever
         // sits in the provider's state.
         let (kem_private_key, kem_public_key) = kem_keypair();
@@ -275,7 +283,7 @@ impl ConnectionProvider for PqProvider {
     }
 }
 
-/// Generates an ML-KEM-768 keypair.
+/// Generates an ML-KEM-1024 keypair.
 fn kem_keypair() -> ([u8; KEM_PRIVATE_KEY_SIZE], [u8; KEM_PUBLIC_KEY_SIZE]) {
     use rand::Rng as _;
     let mut randomness = [0u8; KEM_KEY_GENERATION_SEED_SIZE];
@@ -308,7 +316,7 @@ fn derive_payload_material(shared_secret: &[u8], ticket: &[u8]) -> Result<([u8; 
 mod tests {
     use super::*;
     use aes_gcm::aead::Payload;
-    use libcrux_ml_kem::mlkem768::{MlKem768PublicKey, encapsulate};
+    use libcrux_ml_kem::mlkem1024::{MlKem1024PublicKey, encapsulate};
     use rand::Rng as _;
 
     /// Encrypts a payload exactly like the broker does, so the decrypt path
@@ -320,7 +328,7 @@ mod tests {
     ) -> EncryptedTicketResponse {
         let mut randomness = [0u8; 32];
         rand::rng().fill_bytes(&mut randomness);
-        let public_key = MlKem768PublicKey::from(public_key);
+        let public_key = MlKem1024PublicKey::from(public_key);
         let (ciphertext, shared_secret) = encapsulate(&public_key, randomness);
         let (key, nonce) =
             derive_payload_material(shared_secret.as_ref(), ticket.as_bytes()).unwrap();
@@ -335,7 +343,7 @@ mod tests {
             )
             .unwrap();
         EncryptedTicketResponse {
-            algorithm: "mlkem768+aes256gcm".to_string(),
+            algorithm: TICKET_SUITE.to_string(),
             ciphertext: general_purpose::STANDARD.encode(ciphertext.as_ref()),
             data: general_purpose::STANDARD.encode(data),
         }
@@ -344,8 +352,8 @@ mod tests {
     #[test]
     fn kem_keypair_has_the_expected_sizes() {
         let (private_key, public_key) = kem_keypair();
-        assert_eq!(private_key.len(), KEM_PRIVATE_KEY_SIZE);
-        assert_eq!(public_key.len(), KEM_PUBLIC_KEY_SIZE);
+        assert_eq!(private_key.len(), 3168);
+        assert_eq!(public_key.len(), 1568);
     }
 
     #[test]
@@ -382,6 +390,22 @@ mod tests {
     }
 
     #[test]
+    fn decrypt_response_rejects_an_unknown_suite_tag() {
+        let (private_key, public_key) = kem_keypair();
+        let ticket = "a".repeat(protocol::TICKET_LENGTH);
+        let plaintext = br#"{"remotes": [], "notify": "", "shared_secret": ""}"#;
+        let mut encrypted = encrypt_response(&public_key, &ticket, plaintext);
+        encrypted.algorithm = "mlkem768+aes256gcm".to_string();
+        // Also a ML-KEM-768 sized ciphertext: the tag must be checked before
+        // any decoding, so this fails as "unsupported", not as a bad size.
+        encrypted.ciphertext = general_purpose::STANDARD.encode([0u8; 1088]);
+        let error = PqProvider::decrypt_response(&private_key, &ticket, &encrypted)
+            .err()
+            .expect("an unknown suite tag must be rejected");
+        assert_eq!(error.to_string(), "unsupported ticket suite");
+    }
+
+    #[test]
     fn decrypt_response_rejects_a_wrong_ticket_salt() {
         let (private_key, public_key) = kem_keypair();
         let ticket = "a".repeat(protocol::TICKET_LENGTH);
@@ -409,5 +433,77 @@ mod tests {
         hk.expand(PAYLOAD_HKDF_INFO, &mut okm).unwrap();
         assert_eq!(key, okm[0..32]);
         assert_eq!(nonce, okm[96..108]);
+    }
+
+    #[test]
+    fn decrypt_response_rejects_a_768_sized_ciphertext() {
+        let (private_key, public_key) = kem_keypair();
+        let ticket = "a".repeat(protocol::TICKET_LENGTH);
+        let plaintext = br#"{"remotes": [], "notify": "", "shared_secret": ""}"#;
+        let mut encrypted = encrypt_response(&public_key, &ticket, plaintext);
+        encrypted.ciphertext = general_purpose::STANDARD.encode([0u8; 1088]);
+        let error = PqProvider::decrypt_response(&private_key, &ticket, &encrypted)
+            .err()
+            .expect("a ML-KEM-768 sized ciphertext must be rejected");
+        assert!(format!("{error:#}").contains("invalid KEM ciphertext size"));
+    }
+
+    #[test]
+    fn decrypt_response_rejects_tampered_data() {
+        let (private_key, public_key) = kem_keypair();
+        let ticket = "a".repeat(protocol::TICKET_LENGTH);
+        let plaintext = br#"{"remotes": [], "notify": "", "shared_secret": ""}"#;
+        let mut encrypted = encrypt_response(&public_key, &ticket, plaintext);
+        let mut data = general_purpose::STANDARD.decode(&encrypted.data).unwrap();
+        let tag_byte = data.len() - 1;
+        data[tag_byte] ^= 1;
+        encrypted.data = general_purpose::STANDARD.encode(data);
+        let error = PqProvider::decrypt_response(&private_key, &ticket, &encrypted)
+            .err()
+            .expect("a tampered GCM tag must be rejected");
+        assert!(format!("{error:#}").contains("payload decryption failed"));
+    }
+
+    #[test]
+    fn decrypt_response_rejects_a_tampered_kem_ciphertext() {
+        let (private_key, public_key) = kem_keypair();
+        let ticket = "a".repeat(protocol::TICKET_LENGTH);
+        let plaintext = br#"{"remotes": [], "notify": "", "shared_secret": ""}"#;
+        let mut encrypted = encrypt_response(&public_key, &ticket, plaintext);
+        let mut kem_ciphertext = general_purpose::STANDARD
+            .decode(&encrypted.ciphertext)
+            .unwrap();
+        kem_ciphertext[0] ^= 1;
+        encrypted.ciphertext = general_purpose::STANDARD.encode(kem_ciphertext);
+        // ML-KEM implicit rejection: a tampered ciphertext decapsulates to a
+        // wrong secret, so the payload cipher is the one that fails.
+        let error = PqProvider::decrypt_response(&private_key, &ticket, &encrypted)
+            .err()
+            .expect("a tampered KEM ciphertext must be rejected");
+        assert!(format!("{error:#}").contains("payload decryption failed"));
+    }
+
+    /// Vector built with the broker's construction (`kem.py` and `encrypted_dict`
+    /// in openuds `origin/v5.0`, pqcrypto 1.0.0) for the public key of the fixed
+    /// seed below. It pins the wire contract instead of round-tripping this
+    /// module's own encoder. Regenerate it if the broker's suite changes.
+    #[test]
+    fn decrypt_response_accepts_a_broker_vector() {
+        let keypair = generate_key_pair([7u8; KEM_KEY_GENERATION_SEED_SIZE]);
+        let private_key: [u8; KEM_PRIVATE_KEY_SIZE] = *keypair.private_key().as_slice();
+        let encrypted = EncryptedTicketResponse {
+            algorithm: "MLKEM1024-AES-256-GCM".to_string(),
+            ciphertext: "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".to_string(),
+            data: "JKwGxY2grPXJF58k+/cxxpQ4kY+KRlhpAwj9uHujo/cFhBNfIohYKLIZofS6lX3pHsVlWiVHuBSXPrnBGZNCw4PrSv5hxcOJGXfkDZMWotXGji/ZzLnt8Iu484DaAMJeQcGU+aixKHdhPYRXYCrcinQSay5DrYSAHFFYIUjuHihEilChRYgMqhIDENCYUhefPU8phwF4ayvs/Q7BLFBsxOsnDCT1MujCIvs+02mrtqDBoBeTT3rE3Ub9BOS8NTvbDdmyEDV4EZbvrPoA2KbLhJTQMJD3tYTfdriwDKMQpMu1".to_string(),
+        };
+        let response = PqProvider::decrypt_response(
+            &private_key,
+            "0123456789012345678901234567890123456789ABCDEFGH",
+            &encrypted,
+        )
+        .unwrap();
+        assert_eq!(response.notify, "notify-from-broker");
+        assert_eq!(response.shared_secret, "ab".repeat(32));
+        assert_eq!(response.remotes.len(), 1);
     }
 }
