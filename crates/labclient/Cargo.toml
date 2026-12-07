@@ -4,6 +4,8 @@ description = "Laboratory clients for the uds-rp protocol: testclient + referenc
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Internal use: consumed via path/workspace, not published to crates.io.
+publish = false
 authors.workspace = true
 
 [lints]

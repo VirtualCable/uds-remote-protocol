@@ -4,6 +4,8 @@ description = "Framing, channels, handshake, negotiation and errors of the uds-r
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Internal use: consumed via path/workspace, not published to crates.io.
+publish = false
 authors.workspace = true
 
 [lints]

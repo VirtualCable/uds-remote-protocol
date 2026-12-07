@@ -4,6 +4,8 @@ description = "Laboratory control/verification tools for the UDS drivers (udsaud
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Internal use: consumed via path/workspace, not published to crates.io.
+publish = false
 authors.workspace = true
 
 [lints]

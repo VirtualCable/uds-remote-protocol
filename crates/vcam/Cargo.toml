@@ -4,6 +4,8 @@ description = "DirectShow virtual camera source filter: serves UDS RP webcam fra
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Internal use: consumed via path/workspace, not published to crates.io.
+publish = false
 authors.workspace = true
 
 [lints]

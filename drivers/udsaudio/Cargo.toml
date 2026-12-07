@@ -3,6 +3,8 @@ name = "udsaudio"
 version = "0.1.0"
 edition = "2024"
 license = "BSD-3-Clause"
+# Internal use: consumed via path/workspace, not published to crates.io.
+publish = false
 authors = ["Virtual Cable S.L."]
 repository = "https://github.com/VirtualCable/uds-remote-protocol"
 

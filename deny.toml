@@ -1,0 +1,52 @@
+# cargo-deny: license and dependency guardrail (cargo install cargo-deny)
+# Runs in CI: `cargo deny check` — fails on copyleft or dubious deps.
+# For the drivers/ workspace, run `cargo deny check` from inside drivers/
+# too (separate workspace + Cargo.lock); it picks up this same config.
+
+[licenses]
+# Permissive licenses only: anyone may do anything with this,
+# including commercial/closed use. Drivers/DLLs are always statically
+# linked, so LGPL is as restrictive as GPL here: both are out.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",            # adler2 et al. (BSD variants, fully permissive)
+    "BSL-1.0",         # Boost Software License (permissive; ryu, clipboard-win)
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",     # Unicode License Agreement (permissive; unicode-ident)
+    "CDLA-Permissive-2.0",  # data license for webpki-roots (CA cert list), permissive
+    "OFL-1.1",         # SIL Open Font License, bundled font (Inter); fonts-only clause
+    "MPL-2.0",         # file-level copyleft, fine in practice; drop if unwanted
+]
+confidence-threshold = 0.8
+
+[advisories]
+# RustSec security advisories.
+# NOTE: since cargo-deny 0.18+ the old `vulnerability = "warn"` key is
+# gone: vulnerabilities ALWAYS error; the only escape hatch is `ignore`
+# by RUSTSEC id below. unmaintained/unsound demoted to non-blocking.
+yanked = "warn"
+unmaintained = "none"
+unsound = "none"
+ignore = [
+    # { id = "RUSTSEC-YYYY-NNNN", reason = "...", expiry = "YYYY-MM-DD" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# path/git deps in private (publish = false) crates are not wildcards;
+# only crates.io "*" version specs should fail.
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only (git pinned to a commit if ever needed)
+unknown-registry = "deny"
+unknown-git = "warn"
+allow-git = []
