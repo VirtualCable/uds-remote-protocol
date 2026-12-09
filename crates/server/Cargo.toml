@@ -23,6 +23,20 @@ vp9 = ["codec/codec-vp9"]
 jpeg = ["codec/codec-jpeg"]
 ladder = ["codec/codec-ladder"]
 opus = ["codec/codec-opus"]
+# Linux Wayland backend: screen capture (xdg-desktop-portal ScreenCast over
+# PipeWire) and input injection (RemoteDesktop portal). Linux-only deps below.
+wayland = ["dep:ashpd", "dep:pipewire"]
+# Real login into a headless wlroots compositor (PAM + logind), with screen
+# capture and input through the compositor's own protocols: no portal, no
+# consent dialog. Implies `wayland` for the shared keymap/pixel helpers.
+wayland-headless = [
+    "wayland",
+    "dep:libc",
+    "dep:wayland-client",
+    "dep:wayland-protocols-misc",
+    "dep:wayland-protocols-wlr",
+    "dep:xkbcommon",
+]
 
 [dependencies]
 protocol.workspace = true
@@ -39,6 +53,20 @@ getrandom.workspace = true
 serde.workspace = true
 sha2.workspace = true
 toml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"], optional = true }
+pipewire = { version = "0.10", features = ["v0_3_44"], optional = true }
+libc = { version = "0.2", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
+xkbcommon = { version = "0.9", optional = true }
+
+[[bin]]
+name = "login-probe"
+path = "src/bin/login-probe.rs"
+required-features = ["wayland-headless"]
 
 [target.'cfg(windows)'.dependencies]
 # Not optional: plain cfg(windows) modules use it without windows-capture.
