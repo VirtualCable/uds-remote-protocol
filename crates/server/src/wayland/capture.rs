@@ -105,12 +105,30 @@ fn run(
         slot: slot.clone(),
         warned_dma_buf: false,
     };
+    let stream_quit = mainloop.clone();
     let _listener = pipewire_stream
         .add_local_listener_with_user_data(data)
-        .state_changed(|_, _, old, new| {
+        .state_changed(move |_, _, old, new| {
             debug!(?old, ?new, "screen stream state");
-            if let pw::stream::StreamState::Error(message) = new {
-                warn!(%message, "PipeWire stream error");
+            let lost = match new {
+                pw::stream::StreamState::Error(message) => {
+                    warn!(%message, "PipeWire stream error; ending the screen capture");
+                    true
+                }
+                pw::stream::StreamState::Unconnected => {
+                    let was_streaming = matches!(
+                        old,
+                        pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming
+                    );
+                    if was_streaming {
+                        warn!("PipeWire stream disconnected; ending the screen capture");
+                    }
+                    was_streaming
+                }
+                _ => false,
+            };
+            if lost {
+                stream_quit.quit();
             }
         })
         .param_changed(on_param)

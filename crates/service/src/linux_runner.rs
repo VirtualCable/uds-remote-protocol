@@ -16,17 +16,16 @@
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::io::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
-use server::wayland::login::{SessionRequest, UserSession};
+use server::wayland::login::{Desktop, SessionRequest, UserSession, unique_socket_name};
 use tracing::{info, warn};
 use transport::{EncryptedStream, TcpTransport, TransportError};
 
@@ -36,11 +35,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Descriptor the session agent reads its connected socket from.
 const SOCKET_FD: libc::c_int = 3;
-const COMPOSITOR_ENV: [(&str, &str); 3] = [
-    ("WLR_BACKENDS", "headless"),
-    ("WLR_RENDERER", "pixman"),
-    ("LIBSEAT_BACKEND", "noop"),
-];
 
 /// Settings shared by every connection.
 struct Runner {
@@ -49,6 +43,7 @@ struct Runner {
     spool_quota_mb: u32,
     clipboard_max_kb: u32,
     input_events_per_sec: u32,
+    desktop: Desktop,
     compositor: PathBuf,
     compositor_config: Option<PathBuf>,
     server: PathBuf,
@@ -61,10 +56,13 @@ struct Account {
     display: OsString,
     uid: u32,
     gid: u32,
+    /// Private session bus of the desktop, when it has one.
+    bus_address: Option<String>,
 }
 
 struct Options {
-    compositor: PathBuf,
+    desktop: Desktop,
+    compositor: Option<PathBuf>,
     compositor_config: Option<PathBuf>,
     server: PathBuf,
 }
@@ -80,7 +78,8 @@ pub fn run() -> Result<()> {
 
 fn parse_args() -> Result<Options> {
     let mut options = Options {
-        compositor: PathBuf::from("/usr/bin/sway"),
+        desktop: Desktop::Sway,
+        compositor: None,
         compositor_config: None,
         server: std::env::current_exe()
             .context("locating the runner binary")?
@@ -92,15 +91,27 @@ fn parse_args() -> Result<Options> {
             .next()
             .with_context(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
-            "--compositor" => options.compositor = PathBuf::from(value),
+            "--desktop" => options.desktop = parse_desktop(&value)?,
+            "--compositor" => options.compositor = Some(PathBuf::from(value)),
             "--compositor-config" => options.compositor_config = Some(PathBuf::from(value)),
             "--server" => options.server = PathBuf::from(value),
             other => bail!(
-                "unknown argument {other}; usage: udsrp-service [--compositor PATH] [--compositor-config PATH] [--server PATH]"
+                "unknown argument {other}; usage: udsrp-service [--desktop sway|gnome] [--compositor PATH] [--compositor-config PATH] [--server PATH]"
             ),
         }
     }
+    if options.desktop == Desktop::Gnome && options.compositor_config.is_some() {
+        bail!("--compositor-config configures sway; GNOME Shell takes no config file");
+    }
     Ok(options)
+}
+
+fn parse_desktop(value: &str) -> Result<Desktop> {
+    match value {
+        "sway" => Ok(Desktop::Sway),
+        "gnome" => Ok(Desktop::Gnome),
+        other => bail!("unknown desktop {other}; use sway or gnome"),
+    }
 }
 
 fn load_runner(options: Options) -> Result<Runner> {
@@ -120,13 +131,17 @@ fn load_runner(options: Options) -> Result<Runner> {
         .context("connection_method = \"pq\" needs a [broker] section")?;
     let provider = PqProvider::new(&broker.url, broker.verify_ssl)?;
     info!(config = %path.display(), url = %broker.url, mode = provider.mode(), "linux runner configured");
+    let desktop = options.desktop;
     Ok(Runner {
         provider,
         bind: config.bind,
         spool_quota_mb: config.limits.spool_quota_mb,
         clipboard_max_kb: config.limits.clipboard_max_kb,
         input_events_per_sec: config.limits.input_events_per_sec,
-        compositor: options.compositor,
+        desktop,
+        compositor: options
+            .compositor
+            .unwrap_or_else(|| PathBuf::from(desktop.default_compositor())),
         compositor_config: options.compositor_config,
         server: options.server,
     })
@@ -193,6 +208,7 @@ fn serve_connection(
         ),
     )?;
     let mut session = login(&runner, &credentials.user, &credentials.password)?;
+    let bus_address = session.bus_address().map(str::to_owned);
     let socket_path = session.socket().to_path_buf();
     let runtime_dir = socket_path
         .parent()
@@ -202,13 +218,14 @@ fn serve_connection(
         .file_name()
         .context("the compositor socket has no name")?
         .to_os_string();
-    let (uid, gid) = account_of(&runtime_dir)?;
+    let (uid, gid) = session.ids();
     let account = Account {
         user: credentials.user.clone(),
         runtime_dir,
         display,
         uid,
         gid,
+        bus_address,
     };
     info!(%peer, user = %account.user, "headless session ready");
 
@@ -324,25 +341,21 @@ fn login(runner: &Runner, user: &str, password: &str) -> Result<UserSession> {
         .compositor_config
         .as_ref()
         .map(|path| path.display().to_string());
-    let mut compositor_args: Vec<&str> = Vec::new();
-    if let Some(path) = config.as_deref() {
-        compositor_args.extend(["--config", path]);
-    }
+    let socket = runner.desktop.socket_prefix().map(unique_socket_name);
+    let compositor_args = runner
+        .desktop
+        .compositor_args(config.as_deref(), socket.as_deref());
     UserSession::start(&SessionRequest {
         user,
         password,
         compositor: &runner.compositor,
         compositor_args: &compositor_args,
-        compositor_env: &COMPOSITOR_ENV,
+        compositor_env: runner.desktop.compositor_env(),
         socket_timeout: LOGIN_TIMEOUT,
+        session_bus: runner.desktop.needs_session_bus(),
+        socket_name: socket.as_deref(),
     })
     .with_context(|| format!("starting the session of {user}"))
-}
-
-fn account_of(runtime_dir: &Path) -> Result<(u32, u32)> {
-    let metadata = std::fs::metadata(runtime_dir)
-        .with_context(|| format!("reading {}", runtime_dir.display()))?;
-    Ok((metadata.uid(), metadata.gid()))
 }
 
 fn spawn_agent(
@@ -353,7 +366,11 @@ fn spawn_agent(
 ) -> Result<Child> {
     let mut command = Command::new(&runner.server);
     command
-        .args(["--agent-config-stdin", "--source", "wayland-headless"])
+        .args([
+            "--agent-config-stdin",
+            "--source",
+            runner.desktop.agent_source(),
+        ])
         .env_clear()
         .env("XDG_RUNTIME_DIR", &account.runtime_dir)
         .env("WAYLAND_DISPLAY", &account.display)
@@ -364,6 +381,9 @@ fn spawn_agent(
         .env("RUST_LOG", "info")
         .current_dir(&account.runtime_dir)
         .stdin(Stdio::piped());
+    if let Some(address) = &account.bus_address {
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
+    }
     let (uid, gid) = (account.uid, account.gid);
     // SAFETY: the closure runs in the forked child before exec and only makes
     // async-signal-safe system calls.
@@ -434,7 +454,10 @@ mod agent_tests {
 
     #[test]
     fn the_agent_is_stopped_once_the_desktop_ends() {
-        let mut agent = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+        let mut agent = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
         let mut checks = 0;
         let status = wait_for_agent(&mut agent, || {
             checks += 1;

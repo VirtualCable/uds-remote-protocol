@@ -50,6 +50,12 @@ impl FrameSlot {
         ready.notify_all();
     }
 
+    /// The negotiated pixel size, if the stream has negotiated one.
+    pub fn geometry(&self) -> Option<(u32, u32)> {
+        let (state, _) = &*self.shared;
+        lock(state).geometry
+    }
+
     /// Waits up to `timeout` for the negotiated size. `None` on timeout, or
     /// when the producer stops before negotiating.
     pub fn wait_geometry(&self, timeout: Duration) -> Option<(u32, u32)> {

@@ -8,7 +8,7 @@
 //! desktop capture (DXGI, Windows) over the protocol.
 //!
 //! Usage: `server --key <hex64> [--ticket <hex96>] [--bind host:port]
-//!                 [--source synthetic|dxgi|wayland] [--output N | --output-name SUBSTR]
+//!                 [--source synthetic|dxgi|wayland|mutter] [--output N | --output-name SUBSTR]
 //!                 [--wayland-restore-token PATH]
 //!                 [--preset NAME] [--bitrate KBPS]
 //!                 [--width N] [--height N] [--fps N] [--max-frames N]
@@ -2182,6 +2182,9 @@ async fn open_wayland(args: &Args) -> Result<WaylandParts> {
     if args.source == "wayland-headless" {
         return open_headless();
     }
+    if args.source == "mutter" {
+        return open_mutter().await;
+    }
     if args.source != "wayland" {
         return Ok((None, None));
     }
@@ -2210,6 +2213,21 @@ fn open_headless() -> Result<WaylandParts> {
         Box::new(server::wayland::headless::HeadlessSession::connect(&socket)?);
     let injector: Box<dyn server::input::InputInjector> =
         Box::new(server::wayland::headless::HeadlessSession::connect(&socket)?);
+    Ok((Some(capture), Some(injector)))
+}
+
+/// Opens the GNOME Shell session the runner started for this user, through its
+/// ScreenCast and RemoteDesktop services on the session bus.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+async fn open_mutter() -> Result<WaylandParts> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let (capture, injector) = tokio::task::spawn_blocking(move || {
+        server::wayland::mutter::open(std::path::Path::new(&runtime_dir))
+    })
+    .await
+    .context("the GNOME session task stopped")??;
+    let capture: WaylandCapturePart = Box::new(capture);
+    let injector: Box<dyn server::input::InputInjector> = Box::new(injector);
     Ok((Some(capture), Some(injector)))
 }
 
@@ -4555,11 +4573,8 @@ impl Source {
                 Ok(Self::Dxgi { source, last: None })
             }
             #[cfg(all(target_os = "linux", feature = "wayland"))]
-            "wayland" | "wayland-headless" => match wayland {
-                Some(source) => Ok(Self::Wayland {
-                    source,
-                    last: None,
-                }),
+            "wayland" | "wayland-headless" | "mutter" => match wayland {
+                Some(source) => Ok(Self::Wayland { source, last: None }),
                 None => bail!(
                     "the Wayland portal session is not open; a restarted capture needs a new one"
                 ),
@@ -4692,7 +4707,10 @@ async fn run() -> Result<()> {
         getrandom::fill(&mut t).map_err(|e| anyhow::anyhow!("ticket generation: {e}"))?;
         t
     };
-    println!("ticket: {}", protocol::hex::encode(&ticket));
+    // A handed-off ticket is a bearer secret: the service's log must not carry it.
+    if args.handoff.is_none() {
+        println!("ticket: {}", protocol::hex::encode(&ticket));
+    }
 
     // Handoff mode (§18.32): the service already accepted and validated the
     // client connection; we rebuild the socket and serve exactly one

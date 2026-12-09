@@ -3980,6 +3980,7 @@ dependencies = [
  "ashpd",
  "async-trait",
  "codec",
+ "futures-util",
  "getrandom 0.3.4",
  "image",
  "libc",
@@ -4004,6 +4005,7 @@ dependencies = [
  "webp",
  "windows",
  "xkbcommon",
+ "zbus",
 ]
 
 [[package]]

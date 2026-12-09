@@ -9,9 +9,10 @@
 //! `printf 'sudo-password\nuser-password\n' | sudo -S login-probe ...` keeps both
 //! out of the command line.
 //!
-//! The probe logs the user in, starts a headless compositor with the given config,
-//! writes the Wayland socket name to `--ready-file` and waits until the compositor
-//! exits. Stopping the compositor ends the probe and closes the session.
+//! The probe logs the user in, starts a headless compositor (sway with the given
+//! config, or GNOME Shell with `--desktop gnome`), writes the Wayland socket name
+//! to `--ready-file` and waits until the compositor exits. Stopping the compositor
+//! ends the probe and closes the session.
 
 use std::io::{self, BufRead};
 use std::path::PathBuf;
@@ -19,24 +20,20 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use server::wayland::login::{SessionRequest, UserSession};
-
-const WLROOTS_ENV: [(&str, &str); 3] = [
-    ("WLR_BACKENDS", "headless"),
-    ("WLR_RENDERER", "pixman"),
-    ("LIBSEAT_BACKEND", "noop"),
-];
+use server::wayland::login::{Desktop, SessionRequest, UserSession, unique_socket_name};
 
 struct Args {
     user: String,
+    desktop: Desktop,
     compositor: PathBuf,
-    config: PathBuf,
+    config: Option<PathBuf>,
     ready_file: PathBuf,
 }
 
 fn parse_args() -> Result<Args> {
     let mut user = None;
-    let mut compositor = PathBuf::from("/usr/bin/sway");
+    let mut desktop = Desktop::Sway;
+    let mut compositor = None;
     let mut config = None;
     let mut ready_file = None;
     let mut args = std::env::args().skip(1);
@@ -46,18 +43,31 @@ fn parse_args() -> Result<Args> {
             .with_context(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--user" => user = Some(value),
-            "--compositor" => compositor = PathBuf::from(value),
+            "--desktop" => desktop = parse_desktop(&value)?,
+            "--compositor" => compositor = Some(PathBuf::from(value)),
             "--config" => config = Some(PathBuf::from(value)),
             "--ready-file" => ready_file = Some(PathBuf::from(value)),
             other => bail!("unknown option {other}"),
         }
     }
+    if desktop == Desktop::Gnome && config.is_some() {
+        bail!("--config configures sway; GNOME Shell takes no config file");
+    }
     Ok(Args {
         user: user.context("--user is required")?,
-        compositor,
-        config: config.context("--config is required")?,
+        desktop,
+        compositor: compositor.unwrap_or_else(|| PathBuf::from(desktop.default_compositor())),
+        config,
         ready_file: ready_file.context("--ready-file is required")?,
     })
+}
+
+fn parse_desktop(value: &str) -> Result<Desktop> {
+    match value {
+        "sway" => Ok(Desktop::Sway),
+        "gnome" => Ok(Desktop::Gnome),
+        other => bail!("unknown desktop {other}; use sway or gnome"),
+    }
 }
 
 fn read_password() -> Result<String> {
@@ -88,15 +98,20 @@ fn run() -> Result<()> {
     let password = read_password()?;
     let config = args
         .config
-        .to_str()
-        .context("the config path is not valid UTF-8")?;
+        .as_deref()
+        .map(|path| path.to_str().context("the config path is not valid UTF-8"))
+        .transpose()?;
+    let socket = args.desktop.socket_prefix().map(unique_socket_name);
+    let compositor_args = args.desktop.compositor_args(config, socket.as_deref());
     let mut session = UserSession::start(&SessionRequest {
         user: &args.user,
         password: &password,
         compositor: &args.compositor,
-        compositor_args: &["--config", config],
-        compositor_env: &WLROOTS_ENV,
+        compositor_args: &compositor_args,
+        compositor_env: args.desktop.compositor_env(),
         socket_timeout: Duration::from_secs(30),
+        session_bus: args.desktop.needs_session_bus(),
+        socket_name: socket.as_deref(),
     })?;
     drop(password);
     let socket_name = session

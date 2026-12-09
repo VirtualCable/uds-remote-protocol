@@ -14,19 +14,24 @@
 //! Limits of this first version: only the first monitor is served, frames
 //! must be in CPU-mapped memory (buffers in DMA-BUF memory are dropped), the
 //! cursor is drawn into the frames, and lock-key state is not forwarded.
+//!
+//! [`mutter`] serves the same frames and input from a GNOME Shell session,
+//! through its own ScreenCast and RemoteDesktop services, without the portal
+//! and its consent dialog.
 
 mod capture;
 mod frame_slot;
+#[cfg(feature = "wayland-headless")]
+pub mod headless;
 mod input;
 mod keymap;
+#[cfg(feature = "wayland-headless")]
+pub mod login;
+pub mod mutter;
 mod pixels;
 mod pointer;
 mod portal;
 mod restore_token;
-#[cfg(feature = "wayland-headless")]
-pub mod headless;
-#[cfg(feature = "wayland-headless")]
-pub mod login;
 
 use std::path::PathBuf;
 use std::time::Duration;

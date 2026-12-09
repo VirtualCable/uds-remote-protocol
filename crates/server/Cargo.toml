@@ -25,7 +25,7 @@ ladder = ["codec/codec-ladder"]
 opus = ["codec/codec-opus"]
 # Linux Wayland backend: screen capture (xdg-desktop-portal ScreenCast over
 # PipeWire) and input injection (RemoteDesktop portal). Linux-only deps below.
-wayland = ["dep:ashpd", "dep:pipewire"]
+wayland = ["dep:ashpd", "dep:pipewire", "dep:zbus", "dep:futures-util"]
 # Real login into a headless wlroots compositor (PAM + logind), with screen
 # capture and input through the compositor's own protocols: no portal, no
 # consent dialog. Implies `wayland` for the shared keymap/pixel helpers.
@@ -57,6 +57,9 @@ toml.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"], optional = true }
 pipewire = { version = "0.10", features = ["v0_3_44"], optional = true }
+# Defaults off: they add tracing to the lock. proxy for client calls, tokio as ashpd enables it.
+zbus = { version = "6.0.0", default-features = false, features = ["proxy", "tokio"], optional = true }
+futures-util = { version = "0.3", optional = true }
 libc = { version = "0.2", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
