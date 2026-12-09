@@ -11,6 +11,8 @@
 #[cfg(windows)]
 mod agent;
 pub mod broker;
+#[cfg(unix)]
+pub mod linux_runner;
 #[cfg(windows)]
 mod console;
 #[cfg(windows)]
