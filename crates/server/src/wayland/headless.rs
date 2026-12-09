@@ -629,8 +629,8 @@ mod tests {
     ///
     /// ```text
     /// UDSRP_HEADLESS_SOCKET=/run/user/1000/wayland-2 \
-    /// UDSRP_HEADLESS_KEY_MARKER=/home/uds/dl/marker-key-x \
-    /// UDSRP_HEADLESS_BUTTON_MARKER=/home/uds/dl/marker-button1 \
+    /// UDSRP_HEADLESS_KEY_MARKER=$HOME/marker-key-x \
+    /// UDSRP_HEADLESS_BUTTON_MARKER=$HOME/marker-button1 \
     /// cargo test -p server --features wayland-headless --lib live_headless -- --ignored --nocapture
     /// ```
     #[test]
