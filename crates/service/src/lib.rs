@@ -11,8 +11,6 @@
 #[cfg(windows)]
 mod agent;
 pub mod broker;
-#[cfg(unix)]
-pub mod linux_runner;
 #[cfg(windows)]
 mod console;
 #[cfg(windows)]
@@ -21,6 +19,8 @@ mod console_fsm;
 mod credprov;
 #[cfg(windows)]
 mod install;
+#[cfg(unix)]
+pub mod linux_runner;
 #[cfg(windows)]
 mod listener;
 #[cfg(windows)]

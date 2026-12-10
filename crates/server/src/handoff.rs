@@ -87,6 +87,8 @@ pub fn reconstruct_tcp(blob: &[u8]) -> Result<TcpStream> {
     // SAFETY: the service dup2'd its accepted socket onto this descriptor
     // before exec; nothing else in this process owns it.
     let std_stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-    std_stream.set_nonblocking(true).context("set_nonblocking")?;
+    std_stream
+        .set_nonblocking(true)
+        .context("set_nonblocking")?;
     TcpStream::from_std(std_stream).context("tokio TcpStream from std")
 }

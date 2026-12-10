@@ -2209,10 +2209,12 @@ fn open_headless() -> Result<WaylandParts> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
     let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_string());
     let socket = std::path::PathBuf::from(runtime_dir).join(display);
-    let capture: WaylandCapturePart =
-        Box::new(server::wayland::headless::HeadlessSession::connect(&socket)?);
-    let injector: Box<dyn server::input::InputInjector> =
-        Box::new(server::wayland::headless::HeadlessSession::connect(&socket)?);
+    let capture: WaylandCapturePart = Box::new(
+        server::wayland::headless::HeadlessSession::connect(&socket)?,
+    );
+    let injector: Box<dyn server::input::InputInjector> = Box::new(
+        server::wayland::headless::HeadlessSession::connect(&socket)?,
+    );
     Ok((Some(capture), Some(injector)))
 }
 
@@ -4595,9 +4597,7 @@ impl Source {
                 source.dimensions()
             }
             #[cfg(all(target_os = "linux", feature = "wayland"))]
-            Self::Wayland { source, .. } => {
-                source.dimensions()
-            }
+            Self::Wayland { source, .. } => source.dimensions(),
         }
     }
 
