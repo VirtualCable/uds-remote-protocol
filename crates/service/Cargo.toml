@@ -32,6 +32,12 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+server = { path = "../server", features = ["wayland-headless"] }
+transport.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "macros", "sync"] }
+
 [target.'cfg(windows)'.dependencies]
 transport.workspace = true
 flume.workspace = true

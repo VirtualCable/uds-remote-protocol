@@ -1,0 +1,1129 @@
+// BSD 3-Clause License
+// Copyright (c) 2026, Virtual Cable S.L.
+// All rights reserved.
+// Authors: Adolfo Gómez, dkmaster at dkmon dot com
+// Authors: Andres Schumann, aschumann at virtualcable dot es
+
+//! Linux runner (lab prototype): the Linux counterpart of the Windows service.
+//!
+//! Per connection: ML-KEM handshake with the ticket validated against the
+//! broker, PAM login as the account of the grant, a headless wlroots
+//! compositor started as that account, `SessionReady`, and the connected
+//! socket handed to a `server` process running as the same account. The
+//! server reads its config from stdin and finds the socket on fd 3.
+//! Connections are served one at a time, in the order they are accepted.
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::io::{self, Write as _};
+use std::net::SocketAddr;
+use std::os::unix::io::AsRawFd as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
+use server::wayland::login::{Desktop, SessionRequest, UserSession, unique_socket_name};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+use transport::{EncryptedStream, TcpTransport, TransportError};
+
+use crate::broker::{
+    ConnectionProvider, PqProvider, SessionCredentials, SessionGrant, SessionStats,
+};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Descriptor the session agent reads its connected socket from.
+const SOCKET_FD: libc::c_int = 3;
+
+/// Settings shared by every connection.
+struct Runner {
+    provider: Arc<PqProvider>,
+    bind: SocketAddr,
+    spool_quota_mb: u32,
+    clipboard_max_kb: u32,
+    input_events_per_sec: u32,
+    desktop: Desktop,
+    compositor: PathBuf,
+    compositor_config: Option<PathBuf>,
+    server: PathBuf,
+}
+
+/// Account the session runs as, taken from its compositor's runtime directory.
+struct Account {
+    user: String,
+    runtime_dir: PathBuf,
+    display: OsString,
+    uid: u32,
+    gid: u32,
+    /// Private session bus of the desktop, when it has one.
+    bus_address: Option<String>,
+}
+
+struct Options {
+    desktop: Desktop,
+    compositor: Option<PathBuf>,
+    compositor_config: Option<PathBuf>,
+    server: PathBuf,
+}
+
+/// Loads the config, then serves connections until the process is stopped.
+pub fn run() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
+    let runner = Arc::new(load_runner(parse_args()?)?);
+    accept_loop(runner)
+}
+
+fn parse_args() -> Result<Options> {
+    let mut options = Options {
+        desktop: Desktop::Sway,
+        compositor: None,
+        compositor_config: None,
+        server: std::env::current_exe()
+            .context("locating the runner binary")?
+            .with_file_name("server"),
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let value = args
+            .next()
+            .with_context(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--desktop" => options.desktop = parse_desktop(&value)?,
+            "--compositor" => options.compositor = Some(PathBuf::from(value)),
+            "--compositor-config" => options.compositor_config = Some(PathBuf::from(value)),
+            "--server" => options.server = PathBuf::from(value),
+            other => bail!(
+                "unknown argument {other}; usage: udsrp-service [--desktop sway|gnome] [--compositor PATH] [--compositor-config PATH] [--server PATH]"
+            ),
+        }
+    }
+    if options.desktop == Desktop::Gnome && options.compositor_config.is_some() {
+        bail!("--compositor-config configures sway; GNOME Shell takes no config file");
+    }
+    Ok(options)
+}
+
+fn parse_desktop(value: &str) -> Result<Desktop> {
+    match value {
+        "sway" => Ok(Desktop::Sway),
+        "gnome" => Ok(Desktop::Gnome),
+        other => bail!("unknown desktop {other}; use sway or gnome"),
+    }
+}
+
+fn load_runner(options: Options) -> Result<Runner> {
+    let path = server_config::find_config_file().context(
+        "no uds-rp-server.toml in the working directory, next to the binary or in /etc/uds-rp",
+    )?;
+    let config =
+        server_config::load(&path).with_context(|| format!("loading {}", path.display()))?;
+    if config.connection_method != server_config::ConnectionMethod::Pq {
+        bail!(
+            "the linux runner needs connection_method = \"pq\" in {}",
+            path.display()
+        );
+    }
+    let broker = config
+        .broker
+        .context("connection_method = \"pq\" needs a [broker] section")?;
+    let provider = PqProvider::new(&broker.url, broker.verify_ssl)?;
+    info!(config = %path.display(), url = %broker.url, mode = provider.mode(), "linux runner configured");
+    let desktop = options.desktop;
+    Ok(Runner {
+        provider: Arc::new(provider),
+        bind: config.bind,
+        spool_quota_mb: config.limits.spool_quota_mb,
+        clipboard_max_kb: config.limits.clipboard_max_kb,
+        input_events_per_sec: config.limits.input_events_per_sec,
+        desktop,
+        compositor: options
+            .compositor
+            .unwrap_or_else(|| PathBuf::from(desktop.default_compositor())),
+        compositor_config: options.compositor_config,
+        server: options.server,
+    })
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("creating the runtime")
+}
+
+fn accept_loop(runner: Arc<Runner>) -> Result<()> {
+    let runtime = runtime()?;
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind(runner.bind))
+        .with_context(|| format!("binding {}", runner.bind))?;
+    info!(bind = %runner.bind, "linux runner listening");
+    loop {
+        let (socket, peer) = runtime
+            .block_on(listener.accept())
+            .context("accepting a connection")?;
+        info!(%peer, "connection accepted");
+        let socket = socket.into_std().context("detaching the accepted socket")?;
+        // Served on this thread: pam_loginuid writes /proc/self/loginuid, and
+        // that write fails from a worker thread.
+        if let Err(err) = serve_connection(socket, peer, Arc::clone(&runner)) {
+            warn!(%peer, error = %format!("{err:#}"), "connection ended without a session");
+        }
+    }
+}
+
+fn serve_connection(
+    socket: std::net::TcpStream,
+    peer: SocketAddr,
+    runner: Arc<Runner>,
+) -> Result<()> {
+    let runtime = runtime()?;
+    let (mut stream, mut grant) = runtime.block_on(async {
+        let socket =
+            tokio::net::TcpStream::from_std(socket).context("adopting the client socket")?;
+        handshake(
+            socket,
+            peer,
+            &runner.provider,
+            tokio::time::sleep(HANDSHAKE_TIMEOUT),
+        )
+        .await
+    })?;
+    info!(%peer, has_credentials = grant.credentials.is_some(), "ticket validated by the broker");
+    let started = Instant::now();
+    let (logon, stop_grant) = split_grant(&mut grant);
+    let _granted = GrantedSession {
+        runtime: &runtime,
+        runner: Arc::clone(&runner),
+        grant: stop_grant,
+        started,
+    };
+
+    let key = grant.key;
+    let wallpaper_off = grant.wallpaper_off;
+    let channels = grant.channels;
+    let display_policy = grant.display.as_ref();
+    let video = grant.video.as_ref();
+    let credentials = logon.context("the ticket carries no logon credentials")?;
+
+    runtime.block_on(
+        stream.send(
+            protocol::channel::CONTROL,
+            &protocol::ControlMessage::SessionProgress {
+                stage: protocol::SESSION_STAGE_AUTOLOGON,
+            }
+            .encode()?,
+        ),
+    )?;
+    let mut session = login(&runner, &credentials.user, &credentials.password)?;
+    let bus_address = session.bus_address().map(str::to_owned);
+    let socket_path = session.socket().to_path_buf();
+    let runtime_dir = socket_path
+        .parent()
+        .context("the compositor socket has no directory")?
+        .to_path_buf();
+    let display = socket_path
+        .file_name()
+        .context("the compositor socket has no name")?
+        .to_os_string();
+    let (uid, gid) = session.ids();
+    let account = Account {
+        user: credentials.user.clone(),
+        runtime_dir,
+        display,
+        uid,
+        gid,
+        bus_address,
+    };
+    drop(credentials);
+    info!(%peer, user = %account.user, "headless session ready");
+
+    runtime.block_on(stream.send(
+        protocol::channel::CONTROL,
+        &protocol::ControlMessage::SessionReady.encode()?,
+    ))?;
+
+    let (tcp, hello, seqs, session_salt) = stream.into_handoff();
+    let socket = tcp
+        .into_stream()
+        .into_std()
+        .context("tokio -> std socket")?;
+
+    let preset = video
+        .as_ref()
+        .and_then(|video| video.preset.clone())
+        .unwrap_or_else(|| "ladder".to_string());
+    let ladder = video
+        .as_ref()
+        .and_then(|video| video.ladder.clone())
+        .unwrap_or_default();
+    let fps_adapt = video
+        .as_ref()
+        .and_then(|video| video.adaptive_fps.clone())
+        .unwrap_or_default();
+    let fixed_resolution = display_policy
+        .as_ref()
+        .filter(|display| display.fixed)
+        .map_or((0, 0), |display| (display.width, display.height));
+    let agent = AgentConfig {
+        key,
+        ticket: hello.ticket,
+        bind: runner.bind.to_string(),
+        output_name: String::new(),
+        preset,
+        ladder,
+        fps_adapt,
+        stats_csv: String::new(),
+        cam_sink: String::new(),
+        mic_sink: String::new(),
+        quality: String::new(),
+        encoder: String::new(),
+        secure_event: String::new(),
+        fixed_resolution,
+        allow_lock: channels.lock,
+        wallpaper_off,
+        spool_quota_mb: runner.spool_quota_mb,
+        clipboard_max_kb: runner.clipboard_max_kb,
+        input_events_per_sec: runner.input_events_per_sec,
+        channels: channels.to_mask(),
+        handoff: Some(HandoffInfo {
+            send_seq: seqs.send,
+            recv_seq: seqs.recv,
+            session_salt,
+            hello: hello.encode().to_vec(),
+            socket_info: SOCKET_FD.to_le_bytes().to_vec(),
+        }),
+    };
+
+    let mut child = spawn_agent(&runner, &account, &agent, socket.as_raw_fd())?;
+    drop(socket);
+    let status = wait_for_agent(&mut child, || session.compositor_exited())
+        .context("waiting for the session agent")?;
+    info!(%peer, user = %account.user, ?status, "session ended");
+    drop(session);
+    Ok(())
+}
+
+/// Tells the broker that a granted session ended, on every path out of it.
+struct GrantedSession<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    runner: Arc<Runner>,
+    grant: SessionGrant,
+    started: Instant,
+}
+
+/// Takes the logon credentials out of a granted session: they go to the login and nowhere
+/// else. The copy that `GrantedSession` keeps for `stop` has none, since `stop` never reads
+/// the password.
+fn split_grant(grant: &mut SessionGrant) -> (Option<SessionCredentials>, SessionGrant) {
+    let logon = grant.credentials.take();
+    (logon, grant.clone())
+}
+
+/// A grant that is only going to be stopped does not need the logon password.
+fn stop_only(mut grant: SessionGrant) -> SessionGrant {
+    grant.credentials = None;
+    grant
+}
+
+impl Drop for GrantedSession<'_> {
+    fn drop(&mut self) {
+        let stats = SessionStats {
+            elapsed: self.started.elapsed(),
+            bytes_sent: 0,
+            bytes_received: 0,
+        };
+        self.runtime
+            .block_on(self.runner.provider.stop(&self.grant, &stats));
+    }
+}
+
+/// What a handshake shares with the task that asks the broker for its session.
+#[derive(Default)]
+struct GrantSlot {
+    /// The grant the broker answered with, until the handshake takes it.
+    grant: Option<SessionGrant>,
+    /// Set when the handshake gave up. A grant that arrives after that is stopped.
+    abandoned: bool,
+    /// The task that asks the broker. A handshake that gives up waits for it.
+    task: Option<JoinHandle<()>>,
+}
+
+async fn handshake<P, D>(
+    socket: tokio::net::TcpStream,
+    peer: SocketAddr,
+    provider: &Arc<P>,
+    deadline: D,
+) -> Result<(EncryptedStream<TcpTransport>, SessionGrant)>
+where
+    P: ConnectionProvider + 'static,
+    D: Future<Output = ()>,
+{
+    let peer_ip = peer.ip().to_string();
+    let slot = Arc::new(Mutex::new(GrantSlot::default()));
+    let task_provider = Arc::clone(provider);
+    let task_slot = Arc::clone(&slot);
+    let handshake = EncryptedStream::server_handshake_with(
+        TcpTransport::new(socket),
+        None,
+        move |ticket| async move { start_session(&task_provider, &task_slot, ticket, peer_ip).await },
+    );
+    let outcome = tokio::select! {
+        biased;
+        result = handshake => result.context("handshake failed"),
+        () = deadline => Err(anyhow::anyhow!("handshake timed out")),
+    };
+    match outcome {
+        Ok(stream) => {
+            let grant = slot
+                .lock()
+                .expect("grant slot poisoned")
+                .grant
+                .take()
+                .context("handshake finished without a session grant")?;
+            Ok((stream, grant))
+        }
+        Err(err) => {
+            let (grant, task) = abandon_handshake(&slot);
+            settle_abandoned(provider, grant, task).await;
+            Err(err)
+        }
+    }
+}
+
+/// Asks the broker for the session of `ticket` in a task of its own, and waits for the
+/// key of that session. The task keeps running when this wait is cancelled, so a grant
+/// the broker answers late is not lost: the task stops it, or `settle_abandoned` does.
+async fn start_session<P: ConnectionProvider + 'static>(
+    provider: &Arc<P>,
+    slot: &Arc<Mutex<GrantSlot>>,
+    ticket: [u8; protocol::TICKET_LENGTH],
+    peer_ip: String,
+) -> Result<[u8; 32], TransportError> {
+    let (key_tx, key_rx) = oneshot::channel();
+    let task = tokio::spawn(broker_start(
+        Arc::clone(provider),
+        Arc::clone(slot),
+        ticket,
+        peer_ip,
+        key_tx,
+    ));
+    slot.lock().expect("grant slot poisoned").task = Some(task);
+    key_rx
+        .await
+        .map_err(|_| TransportError::UnexpectedMessage("broker: no answer".into()))?
+        .map_err(|err| TransportError::UnexpectedMessage(format!("broker: {err:#}")))
+}
+
+/// The broker call of one handshake. It answers the handshake with the key of the
+/// session, or stops the grant when the handshake has already given up.
+async fn broker_start<P: ConnectionProvider + 'static>(
+    provider: Arc<P>,
+    slot: Arc<Mutex<GrantSlot>>,
+    ticket: [u8; protocol::TICKET_LENGTH],
+    peer_ip: String,
+    key_tx: oneshot::Sender<Result<[u8; 32]>>,
+) {
+    if slot.lock().expect("grant slot poisoned").abandoned {
+        return;
+    }
+    let answer = match provider.start(&ticket, &peer_ip).await {
+        Ok(grant) => {
+            let key = grant.key;
+            if let Some(late) = keep_grant(&slot, grant) {
+                provider
+                    .stop(&stop_only(late), &SessionStats::default())
+                    .await;
+                return;
+            }
+            Ok(key)
+        }
+        Err(err) => Err(err),
+    };
+    let _ = key_tx.send(answer);
+}
+
+/// Keeps a grant for the handshake. When the handshake has already given up, the grant
+/// comes back, so the caller stops it.
+fn keep_grant(slot: &Mutex<GrantSlot>, grant: SessionGrant) -> Option<SessionGrant> {
+    let mut slot = slot.lock().expect("grant slot poisoned");
+    if slot.abandoned {
+        return Some(grant);
+    }
+    slot.grant = Some(grant);
+    None
+}
+
+/// Marks a handshake as given up and takes what its broker call has left: the grant the
+/// handshake kept, if any, and the task that may still be asking the broker.
+fn abandon_handshake(slot: &Mutex<GrantSlot>) -> (Option<SessionGrant>, Option<JoinHandle<()>>) {
+    let mut slot = slot.lock().expect("grant slot poisoned");
+    slot.abandoned = true;
+    (slot.grant.take(), slot.task.take())
+}
+
+/// Waits for the broker call of a given-up handshake to end, then stops the grant the
+/// handshake had kept. Each grant is stopped once: here, or by the task that got it.
+async fn settle_abandoned<P: ConnectionProvider + 'static>(
+    provider: &Arc<P>,
+    grant: Option<SessionGrant>,
+    task: Option<JoinHandle<()>>,
+) {
+    let grant = grant.map(stop_only);
+    if let Some(task) = task {
+        let _ = task.await;
+    }
+    if let Some(grant) = grant {
+        provider.stop(&grant, &SessionStats::default()).await;
+    }
+}
+
+fn login(runner: &Runner, user: &str, password: &str) -> Result<UserSession> {
+    let config = runner
+        .compositor_config
+        .as_ref()
+        .map(|path| path.display().to_string());
+    let socket = runner.desktop.socket_prefix().map(unique_socket_name);
+    let compositor_args = runner
+        .desktop
+        .compositor_args(config.as_deref(), socket.as_deref());
+    UserSession::start(&SessionRequest {
+        user,
+        password,
+        compositor: &runner.compositor,
+        compositor_args: &compositor_args,
+        desktop: runner.desktop,
+        compositor_env: runner.desktop.compositor_env(),
+        socket_timeout: LOGIN_TIMEOUT,
+        session_bus: runner.desktop.needs_session_bus(),
+        socket_name: socket.as_deref(),
+    })
+    .with_context(|| format!("starting the session of {user}"))
+}
+
+fn spawn_agent(
+    runner: &Runner,
+    account: &Account,
+    agent: &AgentConfig,
+    socket_fd: libc::c_int,
+) -> Result<Child> {
+    let mut command = Command::new(&runner.server);
+    command
+        .args([
+            "--agent-config-stdin",
+            "--source",
+            runner.desktop.agent_source(),
+        ])
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", &account.runtime_dir)
+        .env("WAYLAND_DISPLAY", &account.display)
+        .env("HOME", &account.runtime_dir)
+        .env("USER", &account.user)
+        .env("LOGNAME", &account.user)
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("RUST_LOG", "info")
+        .current_dir(&account.runtime_dir)
+        .stdin(Stdio::piped());
+    if let Some(address) = &account.bus_address {
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
+    }
+    let (uid, gid) = (account.uid, account.gid);
+    // SAFETY: the closure runs in the forked child before exec and only makes
+    // async-signal-safe system calls.
+    unsafe {
+        command.pre_exec(move || enter_session(socket_fd, uid, gid));
+    }
+    let mut child = command.spawn().context("starting the session agent")?;
+    deliver_agent_config(
+        &mut child,
+        &encode_agent_config(agent),
+        AGENT_CONFIG_DEADLINE,
+    )?;
+    Ok(child)
+}
+
+/// Time the agent may take to read its configuration from the pipe.
+const AGENT_CONFIG_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Hands the agent its configuration on stdin and closes the pipe. A child that
+/// cannot take it in time is killed and reaped here, not left behind.
+fn deliver_agent_config(child: &mut Child, config: &[u8], deadline: Duration) -> Result<()> {
+    let delivered = match child.stdin.take() {
+        Some(stdin) => write_within(stdin, config, deadline).context("sending the agent config"),
+        None => Err(anyhow::anyhow!("the session agent stdin is not piped")),
+    };
+    if delivered.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    delivered
+}
+
+/// Writes `config` without blocking and gives up at `deadline`. `stdin` is dropped on
+/// every path, which closes the pipe.
+fn write_within(mut stdin: ChildStdin, config: &[u8], deadline: Duration) -> io::Result<()> {
+    let fd = stdin.as_raw_fd();
+    set_nonblocking(fd)?;
+    let until = Instant::now() + deadline;
+    let mut sent = 0;
+    while sent < config.len() {
+        if Instant::now() >= until {
+            return Err(config_timed_out());
+        }
+        match stdin.write(&config[sent..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => sent += written,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => wait_writable(fd, until)?,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Waits until `fd` can take data or its pipe is closed. Fails with `TimedOut` once
+/// `until` has passed; a signal does not restart the wait.
+fn wait_writable(fd: libc::c_int, until: Instant) -> io::Result<()> {
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(config_timed_out());
+        }
+        let millis =
+            libc::c_int::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX);
+        let mut poll_fd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `poll_fd` is one valid pollfd and the count is 1, so the kernel reads
+        // and writes only that entry.
+        match unsafe { libc::poll(&raw mut poll_fd, 1, millis) } {
+            0 => {}
+            ready if ready > 0 => return Ok(()),
+            _ => {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+fn config_timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the session agent did not take its config in time",
+    )
+}
+
+/// Puts `fd` in non-blocking mode.
+fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
+    // SAFETY: `fd` is an open descriptor owned by the caller, and only its status flags
+    // are read and set.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+const AGENT_POLL: Duration = Duration::from_millis(200);
+const AGENT_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// The agent streams the session's desktop, so it is stopped as soon as that desktop ends
+/// (the user logs out, the compositor exits). Otherwise the launcher stays connected to a
+/// session with no desktop.
+fn wait_for_agent(
+    child: &mut Child,
+    mut desktop_ended: impl FnMut() -> io::Result<bool>,
+) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if desktop_ended()? {
+            info!("the desktop ended; stopping the session agent");
+            stop_agent(child)?;
+            return child.wait();
+        }
+        std::thread::sleep(AGENT_POLL);
+    }
+}
+
+fn stop_agent(child: &mut Child) -> io::Result<()> {
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: the child is not reaped yet, so `pid` still names it.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    let deadline = Instant::now() + AGENT_STOP_GRACE;
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        std::thread::sleep(AGENT_POLL);
+    }
+    child.kill()
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::broker::TicketPayload;
+
+    const KEY: [u8; 32] = [7; 32];
+    const TICKET: [u8; protocol::TICKET_LENGTH] = [b'a'; protocol::TICKET_LENGTH];
+    const PEER: &str = "192.0.2.1";
+
+    /// A grant that carries logon credentials, as the broker sends them for a session.
+    fn grant_with_password() -> SessionGrant {
+        let payload = TicketPayload::from_value(serde_json::json!({
+            "version": 1,
+            "credentials": {"user": "u", "domain": "d", "password": "p"},
+        }))
+        .expect("a payload with logon credentials");
+        SessionGrant::from_payload(payload, KEY, None)
+    }
+
+    /// Broker stand-in. It answers after `delay`, or refuses the ticket. When `gated`, a
+    /// call is announced on `entered` and answered only after `release`. Counts its calls.
+    struct FakeBroker {
+        delay: Duration,
+        refuse: bool,
+        gated: bool,
+        entered: Notify,
+        release: Notify,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        stops_with_password: AtomicUsize,
+    }
+
+    impl FakeBroker {
+        fn new(delay: Duration, refuse: bool, gated: bool) -> Arc<Self> {
+            Arc::new(Self {
+                delay,
+                refuse,
+                gated,
+                entered: Notify::new(),
+                release: Notify::new(),
+                starts: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                stops_with_password: AtomicUsize::new(0),
+            })
+        }
+
+        fn answering(delay: Duration) -> Arc<Self> {
+            Self::new(delay, false, false)
+        }
+
+        fn refusing() -> Arc<Self> {
+            Self::new(Duration::ZERO, true, false)
+        }
+
+        fn gated() -> Arc<Self> {
+            Self::new(Duration::ZERO, false, true)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ConnectionProvider for FakeBroker {
+        async fn start(
+            &self,
+            _ticket: &[u8; protocol::TICKET_LENGTH],
+            _client_ip: &str,
+        ) -> Result<SessionGrant> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            if self.gated {
+                self.release.notified().await;
+            }
+            tokio::time::sleep(self.delay).await;
+            if self.refuse {
+                bail!("ticket refused");
+            }
+            Ok(grant_with_password())
+        }
+
+        async fn stop(&self, grant: &SessionGrant, _stats: &SessionStats) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            if grant.credentials.is_some() {
+                self.stops_with_password.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn mode(&self) -> &'static str {
+            "fake"
+        }
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime")
+            .block_on(future)
+    }
+
+    fn new_slot() -> Arc<Mutex<GrantSlot>> {
+        Arc::new(Mutex::new(GrantSlot::default()))
+    }
+
+    /// What a handshake does when it gives up: abandon it, then settle what it left.
+    async fn give_up(broker: &Arc<FakeBroker>, slot: &Mutex<GrantSlot>) {
+        let (grant, task) = abandon_handshake(slot);
+        settle_abandoned(broker, grant, task).await;
+    }
+
+    /// Starts the broker call of a handshake, polls it once and drops it: what a
+    /// handshake does when it gives up before the answer. Nothing else runs meanwhile.
+    fn start_and_leave(broker: &Arc<FakeBroker>, slot: &Arc<Mutex<GrantSlot>>) {
+        let mut call = Box::pin(start_session(broker, slot, TICKET, PEER.into()));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(call.as_mut().poll(&mut context).is_pending());
+    }
+
+    #[test]
+    fn a_grant_answered_in_time_is_kept_for_the_handshake() {
+        let broker = FakeBroker::answering(Duration::ZERO);
+        let slot = new_slot();
+        block_on(async {
+            let key = start_session(&broker, &slot, TICKET, PEER.into())
+                .await
+                .expect("the broker answers");
+            assert_eq!(key, KEY);
+            let task = slot
+                .lock()
+                .expect("slot")
+                .task
+                .take()
+                .expect("the task is kept");
+            task.await.expect("the task ends");
+            assert!(slot.lock().expect("slot").grant.is_some());
+        });
+        assert_eq!(broker.stops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_grant_that_arrives_after_the_handshake_gave_up_is_stopped() {
+        let broker = FakeBroker::gated();
+        let slot = new_slot();
+        block_on(async {
+            start_and_leave(&broker, &slot);
+            tokio::time::timeout(Duration::from_secs(5), broker.entered.notified())
+                .await
+                .expect("the broker call starts");
+            let (grant, task) = abandon_handshake(&slot);
+            assert!(grant.is_none(), "nothing has been answered yet");
+            broker.release.notify_one();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                settle_abandoned(&broker, grant, task),
+            )
+            .await
+            .expect("the broker call settles");
+            assert!(slot.lock().expect("slot").grant.is_none());
+        });
+        assert_eq!(broker.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            broker.stops_with_password.load(Ordering::SeqCst),
+            0,
+            "the late grant is stopped without the logon password"
+        );
+    }
+
+    #[test]
+    fn a_grant_kept_before_the_handshake_gave_up_is_stopped_once() {
+        let broker = FakeBroker::answering(Duration::ZERO);
+        let slot = new_slot();
+        block_on(async {
+            start_session(&broker, &slot, TICKET, PEER.into())
+                .await
+                .expect("the broker answers");
+            give_up(&broker, &slot).await;
+        });
+        assert_eq!(broker.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refused_ticket_fails_the_handshake_and_stops_nothing() {
+        let broker = FakeBroker::refusing();
+        let slot = new_slot();
+        block_on(async {
+            let err = start_session(&broker, &slot, TICKET, PEER.into())
+                .await
+                .expect_err("the broker refuses");
+            assert!(format!("{err:?}").contains("ticket refused"), "{err:?}");
+            give_up(&broker, &slot).await;
+        });
+        assert_eq!(broker.stops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_handshake_that_gives_up_before_its_broker_call_starts_makes_no_call() {
+        let broker = FakeBroker::answering(Duration::ZERO);
+        let slot = new_slot();
+        block_on(async {
+            start_and_leave(&broker, &slot);
+            give_up(&broker, &slot).await;
+        });
+        assert_eq!(broker.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(broker.stops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_handshake_that_times_out_stops_the_grant_its_broker_call_issued() {
+        use std::io::Write as _;
+
+        let broker = FakeBroker::gated();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local listener");
+        let address = listener.local_addr().expect("the listener address");
+        let mut client = std::net::TcpStream::connect(address).expect("the client connects");
+        let hello = protocol::Hello {
+            version: protocol::PROTOCOL_VERSION,
+            command: protocol::Command::Open,
+            flags: 0,
+            ticket: TICKET,
+            pref_width: 0,
+            pref_height: 0,
+        };
+        client
+            .write_all(&hello.encode())
+            .expect("the client sends its hello");
+        let (server, peer) = listener.accept().expect("the server accepts");
+        server.set_nonblocking(true).expect("a non-blocking socket");
+        let (closed_tx, closed) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            client
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .expect("a read timeout");
+            let mut byte = [0u8; 1];
+            loop {
+                match client.read(&mut byte) {
+                    Ok(0) => {
+                        let _ = closed_tx.send(());
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        block_on(async {
+            let socket = tokio::net::TcpStream::from_std(server).expect("adopting the socket");
+            let (deadline_tx, deadline) = tokio::sync::oneshot::channel::<()>();
+            let handshake_done = handshake(socket, peer, &broker, async {
+                let _ = deadline.await;
+            });
+            let deadline_passes = async {
+                broker.entered.notified().await;
+                let _ = deadline_tx.send(());
+                closed.await.expect("the handshake closes its socket");
+                broker.release.notify_one();
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(handshake_done, deadline_passes)
+            })
+            .await
+            .expect("the handshake ends");
+            let err = outcome.err().expect("the handshake gives up");
+            assert_eq!(err.to_string(), "handshake timed out");
+        });
+        assert_eq!(broker.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(broker.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_given_up_handshake_stops_the_grant_it_kept_without_the_logon_password() {
+        let broker = FakeBroker::answering(Duration::ZERO);
+        let slot = new_slot();
+        slot.lock().expect("slot").grant = Some(grant_with_password());
+
+        block_on(give_up(&broker, &slot));
+
+        assert_eq!(
+            broker.stops.load(Ordering::SeqCst),
+            1,
+            "the grant is stopped once"
+        );
+        assert_eq!(
+            broker.stops_with_password.load(Ordering::SeqCst),
+            0,
+            "and without the logon password"
+        );
+    }
+}
+
+#[cfg(test)]
+mod granted_session_tests {
+    use super::*;
+    use crate::broker::TicketPayload;
+
+    #[test]
+    fn the_password_leaves_the_grant_and_the_copy_kept_for_stop_has_none() {
+        let payload = TicketPayload::from_value(serde_json::json!({
+            "version": 1,
+            "credentials": {"user": "u", "domain": "d", "password": "p"},
+        }))
+        .expect("a payload with logon credentials");
+        let mut grant = SessionGrant::from_payload(payload, [7; 32], Some("stop-ticket".into()));
+
+        let (logon, kept) = split_grant(&mut grant);
+
+        assert_eq!(logon.expect("the logon credentials").password, "p");
+        assert!(
+            grant.credentials.is_none(),
+            "the grant no longer holds the password"
+        );
+        assert!(
+            kept.credentials.is_none(),
+            "the copy kept for stop has no password"
+        );
+        assert_eq!(kept.key, [7; 32]);
+        assert_eq!(
+            kept.notify.as_deref(),
+            Some("stop-ticket"),
+            "stop keeps its ticket"
+        );
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    use super::*;
+
+    fn io_kind(err: &anyhow::Error) -> Option<io::ErrorKind> {
+        err.downcast_ref::<io::Error>().map(io::Error::kind)
+    }
+
+    #[test]
+    fn an_agent_that_closes_its_stdin_is_killed_and_reaped() {
+        let mut agent = Command::new("sh")
+            .args(["-c", "exec 0<&-; exec sleep 30"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let config = vec![0u8; 1 << 20];
+        let err = deliver_agent_config(&mut agent, &config, AGENT_CONFIG_DEADLINE)
+            .expect_err("the agent closed its stdin");
+        assert_eq!(io_kind(&err), Some(io::ErrorKind::BrokenPipe));
+        let status = agent
+            .try_wait()
+            .expect("poll the agent")
+            .expect("the agent was reaped");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn an_agent_that_never_reads_its_config_is_killed_at_the_deadline() {
+        let mut agent = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let config = vec![0u8; 1 << 20];
+        let started = Instant::now();
+        let err = deliver_agent_config(&mut agent, &config, Duration::from_millis(200))
+            .expect_err("the agent never reads its config");
+        let waited = started.elapsed();
+        assert_eq!(io_kind(&err), Some(io::ErrorKind::TimedOut));
+        assert!(
+            waited >= Duration::from_millis(200),
+            "gave up after {waited:?}"
+        );
+        assert!(waited < Duration::from_secs(2), "took {waited:?}");
+        let status = agent
+            .try_wait()
+            .expect("poll the agent")
+            .expect("the agent was reaped");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn an_agent_that_reads_its_config_gets_all_of_it() {
+        use std::io::Read as _;
+
+        let mut agent = Command::new("wc")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn wc");
+        let config = vec![7u8; 1 << 20];
+        let delivered = deliver_agent_config(&mut agent, &config, AGENT_CONFIG_DEADLINE);
+        let mut counted = String::new();
+        let read = agent
+            .stdout
+            .take()
+            .expect("stdout is piped")
+            .read_to_string(&mut counted);
+        let status = agent.wait().expect("the agent ends");
+        delivered.expect("the agent takes its config");
+        read.expect("the agent reports the size it read");
+        assert_eq!(counted.trim(), config.len().to_string());
+        assert!(status.success());
+    }
+
+    #[test]
+    fn an_agent_that_exits_on_its_own_is_not_stopped() {
+        let mut agent = Command::new("true").spawn().expect("spawn true");
+        let status = wait_for_agent(&mut agent, || Ok(false)).expect("agent status");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn the_agent_is_stopped_once_the_desktop_ends() {
+        let mut agent = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let mut checks = 0;
+        let status = wait_for_agent(&mut agent, || {
+            checks += 1;
+            Ok(checks > 2)
+        })
+        .expect("agent status");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
+}
+
+/// Runs in the forked child: puts the connected socket on fd 3, then drops
+/// root's supplementary groups and switches to the session account. The
+/// switch needs root, so it comes last.
+fn enter_session(fd: libc::c_int, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
+    // SAFETY: only async-signal-safe calls on this process's own descriptors and
+    // credentials, in an order where every step but the last still needs root.
+    unsafe {
+        let placed = if fd == SOCKET_FD {
+            libc::fcntl(fd, libc::F_SETFD, 0)
+        } else {
+            libc::dup2(fd, SOCKET_FD)
+        };
+        if placed == -1
+            || libc::setgroups(0, std::ptr::null()) == -1
+            || libc::setgid(gid) == -1
+            || libc::setuid(uid) == -1
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}

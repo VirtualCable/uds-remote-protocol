@@ -30,7 +30,10 @@ pub use server_config as config;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod dxgi;
 pub mod fps;
-#[cfg(all(windows, feature = "windows-capture"))]
+#[cfg(any(
+    all(windows, feature = "windows-capture"),
+    all(target_os = "linux", feature = "wayland-headless")
+))]
 pub mod handoff;
 pub mod input;
 pub mod mic;
@@ -54,3 +57,5 @@ pub mod smartcard;
 pub mod smartcard_pipe;
 pub mod storage;
 pub mod synthetic;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub mod wayland;

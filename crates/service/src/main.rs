@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+// Authors: Andres Schumann, aschumann at virtualcable dot es
 
 //! UDS Remote Protocol orchestrator service (session 0).
 //!
@@ -13,7 +14,7 @@
 //! M0 scope: SCM integration, self-install (`--install` / `--uninstall`),
 //! file logging, start/stop. Later milestones add the orchestration itself.
 //!
-//! Non-Windows builds are a stub that only errors out loudly.
+//! Linux builds run the lab runner (`linux_runner`) instead.
 
 use std::process::ExitCode;
 
@@ -32,7 +33,12 @@ fn run() -> anyhow::Result<()> {
     service::run()
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn run() -> anyhow::Result<()> {
-    anyhow::bail!("udsrp-service is a Windows service; this platform is not supported")
+    service::linux_runner::run()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn run() -> anyhow::Result<()> {
+    anyhow::bail!("udsrp-service is not supported on this platform")
 }
