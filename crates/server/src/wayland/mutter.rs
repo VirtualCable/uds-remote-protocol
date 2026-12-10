@@ -11,13 +11,13 @@
 //! PipeWire stream Mutter announces, and input goes through the Notify calls of
 //! the RemoteDesktop session that drives that stream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use protocol::PointerButton;
 use serde::Serialize;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 use zbus::names::BusName;
@@ -56,6 +56,11 @@ const AXIS_HORIZONTAL: u32 = 1;
 /// Time the session may take to start: its services on the bus, then its PipeWire
 /// stream.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Commands the input queue holds. Consecutive moves share one place; when the queue
+/// is full of other commands, the input session is closed.
+const INPUT_QUEUE_CAPACITY: usize = 1024;
+/// Time one input call may take on the bus. Past it the input session is closed.
+const INPUT_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One input event for the session thread, already in Mutter's units.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,36 +73,122 @@ enum MutterCommand {
         button: i32,
         pressed: bool,
     },
-    /// Moves the pointer to the latest position stored by the injector.
-    Motion,
+    /// Moves the pointer to a normalized position. A run of consecutive moves is
+    /// applied as its last position.
+    Motion {
+        x: u16,
+        y: u16,
+    },
     Scroll {
         axis: u32,
         steps: i32,
     },
 }
 
-/// Latest pointer position, shared by the injector and the session thread. Moves
-/// are not queued one by one: only the last position is sent, so a burst of
-/// motion never pushes key and button events out of the way.
-#[derive(Clone, Default)]
-struct PointerState {
-    /// Normalized position not sent yet.
-    latest: Arc<Mutex<Option<(u16, u16)>>>,
-    /// Whether a `Motion` command is already waiting in the queue.
-    queued: Arc<AtomicBool>,
+/// Keyboard and pointer of a started GNOME session. Dropping it ends the session.
+pub struct MutterInjector {
+    queue: Arc<InputQueue>,
 }
 
-/// Keyboard and pointer of a started GNOME session.
-pub struct MutterInjector {
-    commands: UnboundedSender<MutterCommand>,
-    pointer: PointerState,
+impl Drop for MutterInjector {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
 }
 
 impl MutterInjector {
     fn send(&self, command: MutterCommand) {
-        if self.commands.send(command).is_err() {
-            debug!("the GNOME session is closed; input event dropped");
+        self.queue.push(command);
+    }
+}
+
+/// Input waiting for the session thread, in the order it was sent. A move that
+/// follows a move replaces it, so a burst of moves takes one place.
+struct InputQueue {
+    state: Mutex<QueueState>,
+    ready: Notify,
+}
+
+#[derive(Default)]
+struct QueueState {
+    commands: VecDeque<MutterCommand>,
+    closed: bool,
+}
+
+impl QueueState {
+    /// Drops the commands still queued. `pop` returns nothing after this.
+    fn close(&mut self) {
+        self.closed = true;
+        self.commands.clear();
+    }
+}
+
+impl InputQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState::default()),
+            ready: Notify::new(),
         }
+    }
+
+    fn push(&self, command: MutterCommand) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        if matches!(command, MutterCommand::Motion { .. })
+            && matches!(state.commands.back(), Some(MutterCommand::Motion { .. }))
+        {
+            state.commands.pop_back();
+        }
+        if state.commands.len() == INPUT_QUEUE_CAPACITY {
+            state.close();
+            drop(state);
+            warn!("the GNOME input queue is full; closing the input session");
+            self.ready.notify_one();
+            return;
+        }
+        state.commands.push_back(command);
+        drop(state);
+        self.ready.notify_one();
+    }
+
+    /// The oldest queued command. `None` when nothing is queued or the queue is closed.
+    fn try_pop(&self) -> Option<MutterCommand> {
+        let mut state = self.lock();
+        if state.closed {
+            return None;
+        }
+        state.commands.pop_front()
+    }
+
+    /// Waits for the next command. `None` once the queue is closed.
+    async fn pop(&self) -> Option<MutterCommand> {
+        loop {
+            if self.is_closed() {
+                return None;
+            }
+            if let Some(command) = self.try_pop() {
+                return Some(command);
+            }
+            self.ready.notified().await;
+        }
+    }
+
+    /// Drops what is queued and wakes a session thread that waits for input.
+    fn close(&self) {
+        self.lock().close();
+        self.ready.notify_one();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.state
+            .lock()
+            .expect("the GNOME input queue lock is not poisoned")
     }
 }
 
@@ -120,14 +211,7 @@ impl InputInjector for MutterInjector {
             debug!(display_id, "only the first GNOME stream is served");
             return;
         }
-        *self
-            .pointer
-            .latest
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((x, y));
-        if !self.pointer.queued.swap(true, Ordering::AcqRel) {
-            self.send(MutterCommand::Motion);
-        }
+        self.send(MutterCommand::Motion { x, y });
     }
 
     fn pointer_button(&mut self, button: PointerButton, down: bool) {
@@ -165,10 +249,13 @@ impl InputInjector for MutterInjector {
 /// Blocks until the screen stream has negotiated its format.
 pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
     let (ready_tx, ready_rx) = std_mpsc::channel();
-    let (commands_tx, commands_rx) = unbounded_channel();
-    let pointer = PointerState::default();
+    let queue = Arc::new(InputQueue::new());
+    // Created before the thread: if opening fails below, dropping it ends the thread.
+    let injector = MutterInjector {
+        queue: Arc::clone(&queue),
+    };
     let slot = FrameSlot::new();
-    let (thread_pointer, thread_slot) = (pointer.clone(), slot.clone());
+    let (thread_queue, thread_slot) = (queue, slot.clone());
     thread::Builder::new()
         .name("gnome-session".to_string())
         .spawn(move || {
@@ -182,7 +269,7 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
                     return;
                 }
             };
-            runtime.block_on(run(ready_tx, commands_rx, thread_pointer, thread_slot));
+            runtime.block_on(run(ready_tx, thread_queue, thread_slot));
         })
         .context("starting the GNOME session thread")?;
     let node_id = ready_rx
@@ -207,22 +294,14 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
             dims: (width, height),
             _pipewire: pipewire,
         },
-        MutterInjector {
-            commands: commands_tx,
-            pointer,
-        },
+        injector,
     ))
 }
 
 /// Runs the session on the thread's runtime: starts the RemoteDesktop session
 /// within `SETUP_TIMEOUT` (if Mutter never answers, the thread ends), reports its
 /// stream, then applies input until the injector goes away.
-async fn run(
-    ready: std_mpsc::Sender<Result<u32>>,
-    mut commands: UnboundedReceiver<MutterCommand>,
-    pointer: PointerState,
-    geometry: FrameSlot,
-) {
+async fn run(ready: std_mpsc::Sender<Result<u32>>, queue: Arc<InputQueue>, geometry: FrameSlot) {
     let session = match timeout(SETUP_TIMEOUT, start()).await {
         Ok(Ok(session)) => session,
         Ok(Err(err)) => {
@@ -237,12 +316,26 @@ async fn run(
         }
     };
     let _ = ready.send(Ok(session.node_id));
-    while let Some(command) = commands.recv().await {
-        if let Err(err) = session.apply(command, &pointer, &geometry).await {
-            warn!("GNOME input event failed: {err:#}");
+    while let Some(command) = queue.pop().await {
+        match within(INPUT_CALL_TIMEOUT, session.apply(command, &geometry)).await {
+            Some(Ok(())) => {}
+            Some(Err(err)) => warn!("GNOME input event failed: {err:#}"),
+            None => {
+                warn!("GNOME did not answer an input call in time; closing the input session");
+                queue.close();
+                break;
+            }
         }
     }
     session.stop().await;
+}
+
+/// `None` when `call` did not finish within `deadline`.
+async fn within<T>(
+    deadline: Duration,
+    call: impl std::future::Future<Output = Result<T>>,
+) -> Option<Result<T>> {
+    timeout(deadline, call).await.ok()
 }
 
 /// A started RemoteDesktop session and the ScreenCast stream it drives.
@@ -254,15 +347,9 @@ struct Session {
 }
 
 impl Session {
-    /// Applies one queued event. A move reads the latest position and the stream
-    /// size as they are at that moment, so it lands where the client pointed even
-    /// if the stream was renegotiated after the move was queued.
-    async fn apply(
-        &self,
-        command: MutterCommand,
-        pointer: &PointerState,
-        geometry: &FrameSlot,
-    ) -> Result<()> {
+    /// Applies one queued event. A move reads the stream size as it is when it is
+    /// applied, so it lands where the client pointed on the stream as it is now.
+    async fn apply(&self, command: MutterCommand, geometry: &FrameSlot) -> Result<()> {
         let remote = self.remote_desktop.as_str();
         match command {
             MutterCommand::Key { keycode, pressed } => {
@@ -287,16 +374,7 @@ impl Session {
                 )
                 .await?;
             }
-            MutterCommand::Motion => {
-                pointer.queued.store(false, Ordering::Release);
-                let latest = pointer
-                    .latest
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take();
-                let Some((x, y)) = latest else {
-                    return Ok(());
-                };
+            MutterCommand::Motion { x, y } => {
                 let Some(size) = geometry.geometry() else {
                     debug!("the GNOME stream has no size yet; pointer move dropped");
                     return Ok(());
@@ -329,17 +407,22 @@ impl Session {
 
     /// Stopping the RemoteDesktop session also stops the ScreenCast it drives.
     async fn stop(&self) {
-        let stopped = call(
-            &self.connection,
-            REMOTE_DESKTOP,
-            self.remote_desktop.as_str(),
-            REMOTE_DESKTOP_SESSION,
-            "Stop",
-            &(),
+        let stopped = within(
+            INPUT_CALL_TIMEOUT,
+            call(
+                &self.connection,
+                REMOTE_DESKTOP,
+                self.remote_desktop.as_str(),
+                REMOTE_DESKTOP_SESSION,
+                "Stop",
+                &(),
+            ),
         )
         .await;
-        if let Err(err) = stopped {
-            debug!("stopping the GNOME remote desktop session: {err:#}");
+        match stopped {
+            Some(Ok(_)) => {}
+            Some(Err(err)) => debug!("stopping the GNOME remote desktop session: {err:#}"),
+            None => debug!("the GNOME remote desktop session did not stop in time"),
         }
     }
 }
@@ -528,31 +611,35 @@ mod tests {
     use super::*;
     use crate::capture::FrameSource;
 
-    fn injector() -> (MutterInjector, UnboundedReceiver<MutterCommand>) {
-        let (commands, receiver) = unbounded_channel();
+    fn injector() -> (MutterInjector, Arc<InputQueue>) {
+        let queue = Arc::new(InputQueue::new());
         (
             MutterInjector {
-                commands,
-                pointer: PointerState::default(),
+                queue: Arc::clone(&queue),
             },
-            receiver,
+            queue,
         )
+    }
+
+    /// Everything queued so far, in the order the session thread would apply it.
+    fn drain(queue: &InputQueue) -> Vec<MutterCommand> {
+        std::iter::from_fn(|| queue.try_pop()).collect()
     }
 
     #[test]
     fn keys_and_buttons_reach_the_session_as_evdev_codes() {
-        let (mut injector, mut received) = injector();
+        let (mut injector, queue) = injector();
         injector.key(true, 0x1E, false);
         injector.pointer_button(PointerButton::Left, false);
         assert_eq!(
-            received.try_recv().unwrap(),
+            queue.try_pop().unwrap(),
             MutterCommand::Key {
                 keycode: 30,
                 pressed: true,
             }
         );
         assert_eq!(
-            received.try_recv().unwrap(),
+            queue.try_pop().unwrap(),
             MutterCommand::Button {
                 button: 0x110,
                 pressed: false,
@@ -562,51 +649,132 @@ mod tests {
 
     #[test]
     fn a_detent_is_one_step_on_its_axis() {
-        let (mut injector, mut received) = injector();
+        let (mut injector, queue) = injector();
         injector.pointer_wheel(1, 0);
         injector.pointer_wheel(0, -1);
         assert_eq!(
-            received.try_recv().unwrap(),
+            queue.try_pop().unwrap(),
             MutterCommand::Scroll {
                 axis: AXIS_VERTICAL,
                 steps: -1,
             }
         );
         assert_eq!(
-            received.try_recv().unwrap(),
+            queue.try_pop().unwrap(),
             MutterCommand::Scroll {
                 axis: AXIS_HORIZONTAL,
                 steps: -1,
             }
         );
-        assert!(received.try_recv().is_err());
+        assert!(queue.try_pop().is_none());
     }
 
     #[test]
-    fn a_burst_of_moves_queues_one_motion_and_keeps_the_last_position() {
-        let (mut injector, mut received) = injector();
+    fn a_move_before_a_click_is_applied_before_it() {
+        let (mut injector, queue) = injector();
+        injector.pointer_move(0, 10, 10);
+        injector.pointer_button(PointerButton::Left, true);
+        injector.pointer_move(0, 500, 500);
+        assert_eq!(
+            drain(&queue),
+            vec![
+                MutterCommand::Motion { x: 10, y: 10 },
+                MutterCommand::Button {
+                    button: 0x110,
+                    pressed: true,
+                },
+                MutterCommand::Motion { x: 500, y: 500 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_of_moves_is_applied_as_its_last_position() {
+        let (mut injector, queue) = injector();
         for step in 0..1000u16 {
             injector.pointer_move(0, step, step);
         }
         injector.key(true, 0x1E, false);
+        assert_eq!(
+            drain(&queue),
+            vec![
+                MutterCommand::Motion { x: 999, y: 999 },
+                MutterCommand::Key {
+                    keycode: 30,
+                    pressed: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_burst_of_moves_takes_one_place_and_keeps_its_last_position() {
+        let (mut injector, queue) = injector();
+        for step in 0..2048u16 {
+            injector.pointer_move(0, step, 0);
+        }
+        assert!(!queue.is_closed());
+        assert_eq!(drain(&queue), vec![MutterCommand::Motion { x: 2047, y: 0 }]);
+    }
+
+    #[test]
+    fn a_full_queue_closes_the_input_session() {
+        let (mut injector, queue) = injector();
+        for _ in 0..INPUT_QUEUE_CAPACITY {
+            injector.key(true, 0x1E, false);
+        }
+        assert!(!queue.is_closed());
         injector.key(false, 0x1E, false);
-        assert_eq!(received.try_recv().unwrap(), MutterCommand::Motion);
+        assert!(queue.is_closed());
+        assert!(queue.try_pop().is_none());
+    }
+
+    #[test]
+    fn dropping_the_injector_closes_the_queue() {
+        let (injector, queue) = injector();
+        drop(injector);
+        assert!(queue.is_closed());
+    }
+
+    /// Counts the wake-ups of the task that polls a future by hand.
+    #[derive(Default)]
+    struct WakeCounter(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn closing_the_queue_wakes_a_pending_pop() {
+        let queue = InputQueue::new();
+        let counter = Arc::new(WakeCounter::default());
+        let waker = std::task::Waker::from(Arc::clone(&counter));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut pop = std::pin::pin!(queue.pop());
+        assert!(pop.as_mut().poll(&mut context).is_pending());
+        queue.close();
+        assert!(counter.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
         assert_eq!(
-            received.try_recv().unwrap(),
-            MutterCommand::Key {
-                keycode: 30,
-                pressed: true,
-            }
+            pop.as_mut().poll(&mut context),
+            std::task::Poll::Ready(None)
         );
-        assert_eq!(
-            received.try_recv().unwrap(),
-            MutterCommand::Key {
-                keycode: 30,
-                pressed: false,
-            }
-        );
-        assert!(received.try_recv().is_err());
-        assert_eq!(*injector.pointer.latest.lock().unwrap(), Some((999, 999)));
+    }
+
+    #[test]
+    fn a_call_that_never_answers_is_cut_off_at_its_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime");
+        let never = runtime.block_on(within(
+            Duration::from_millis(20),
+            std::future::pending::<Result<()>>(),
+        ));
+        assert!(never.is_none());
+        let answered = runtime.block_on(within(Duration::from_secs(5), async { Ok(7) }));
+        assert!(matches!(answered, Some(Ok(7))));
     }
 
     #[test]

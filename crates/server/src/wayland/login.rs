@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use tracing::{debug, info};
+use tracing::debug;
 
 /// PAM service whose stack already has password auth and pam_systemd.
 const PAM_SERVICE: &str = "login";
@@ -122,19 +122,42 @@ const WLROOTS_ENV: [(&str, &str); 3] = [
 /// Prefix of the name of the socket GNOME Shell listens on. Each session adds its
 /// own marker, so no two sessions share a name.
 const GNOME_SOCKET_PREFIX: &str = "gnome-desk";
-/// Environment of a GNOME Shell session on the Wayland backend. The data dirs must
-/// list /var/lib/snapd/desktop, or the app grid misses the snap applications.
-const GNOME_ENV: [(&str, &str); 6] = [
+/// Environment of a GNOME Shell session on the Wayland backend. `XDG_DATA_DIRS` is
+/// not here: it is built from the PAM value by `merged_data_dirs`.
+const GNOME_ENV: [(&str, &str); 5] = [
     ("XDG_CURRENT_DESKTOP", "GNOME"),
     ("XDG_SESSION_DESKTOP", "gnome"),
     ("XDG_SESSION_TYPE", "wayland"),
     ("GDK_BACKEND", "wayland"),
     ("XDG_MENU_PREFIX", "gnome-"),
-    (
-        "XDG_DATA_DIRS",
-        "/usr/local/share:/usr/share:/var/lib/snapd/desktop",
-    ),
 ];
+/// Freedesktop data dirs of a session when PAM sets none.
+const DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
+/// Where snapd exports the desktop files of snap applications.
+const SNAP_DESKTOP_DIR: &str = "/var/lib/snapd/desktop";
+
+/// `XDG_DATA_DIRS` of a session: the value PAM set, or the defaults, with the snap
+/// desktop directory appended when it is missing.
+fn merged_data_dirs(configured: Option<&str>) -> String {
+    let base = match configured {
+        Some(dirs) if !dirs.is_empty() => dirs,
+        _ => DEFAULT_DATA_DIRS,
+    };
+    if base.split(':').any(|dir| dir == SNAP_DESKTOP_DIR) {
+        base.to_string()
+    } else {
+        format!("{base}:{SNAP_DESKTOP_DIR}")
+    }
+}
+
+/// PAM modules may rename the account. A session is only opened for the account
+/// that was asked for.
+fn ensure_account(requested: &str, authenticated: &str) -> Result<()> {
+    if authenticated != requested {
+        bail!("PAM authenticated {authenticated}, not the requested account {requested}");
+    }
+    Ok(())
+}
 
 impl Desktop {
     /// Compositor binary used when the caller names none.
@@ -220,6 +243,9 @@ pub struct SessionRequest<'a> {
     pub compositor: &'a Path,
     /// Arguments for the compositor.
     pub compositor_args: &'a [&'a str],
+    /// Desktop the compositor serves. GNOME gets the snap desktop directory in its
+    /// data dirs.
+    pub desktop: Desktop,
     /// Environment for the compositor, on top of the PAM environment.
     pub compositor_env: &'a [(&'a str, &'a str)],
     /// How long the compositor may take to create its Wayland socket.
@@ -252,28 +278,19 @@ impl UserSession {
     pub fn start(request: &SessionRequest<'_>) -> Result<Self> {
         let mut pam = PamLogin::start(request.user, request.password)?;
         pam.authenticate()?;
-        pam.open_session()?;
-        info!(user = request.user, "login step: pam session opened");
-        let authenticated = pam.authenticated_user()?;
-        if authenticated != request.user {
-            bail!(
-                "PAM authenticated {authenticated}, not the requested account {}",
-                request.user
-            );
-        }
+        ensure_account(request.user, &pam.authenticated_user()?)?;
+        pam.open_session(request.user)?;
+        ensure_account(request.user, &pam.authenticated_user()?)?;
         let pam_env = pam.environment();
         let marker = session_marker();
 
         let account = Account::lookup(request.user)?;
-        info!(user = request.user, "login step: account resolved");
         // The path comes from the account, not from PAM's environment: this code
         // reads that directory as root.
         let runtime_dir = PathBuf::from(format!("/run/user/{}", account.uid));
         check_runtime_dir(&runtime_dir, account.uid)?;
-        info!("login step: runtime directory checked");
         let before = wayland_sockets(&runtime_dir)?;
         let (bus, bus_address) = if request.session_bus {
-            info!("login step: starting the session bus");
             let socket_name = format!("{SESSION_BUS_SOCKET}-{marker}");
             let (daemon, address) = spawn_session_bus(
                 &runtime_dir,
@@ -292,11 +309,24 @@ impl UserSession {
             (None, None)
         };
 
+        let data_dirs = (request.desktop == Desktop::Gnome).then(|| {
+            merged_data_dirs(
+                pam_env
+                    .iter()
+                    .find(|(key, _)| key.as_str() == "XDG_DATA_DIRS")
+                    .map(|(_, value)| value.as_str()),
+            )
+        });
         let mut command = Command::new(request.compositor);
         command
             .args(request.compositor_args)
             .env_clear()
-            .envs(pam_env)
+            .envs(pam_env);
+        // Set before compositor_env, so an explicit XDG_DATA_DIRS there still wins.
+        if let Some(dirs) = &data_dirs {
+            command.env("XDG_DATA_DIRS", dirs);
+        }
+        command
             .envs(request.compositor_env.iter().copied())
             .env("HOME", &account.home)
             .env("USER", request.user)
@@ -308,20 +338,15 @@ impl UserSession {
         if let Some(address) = &bus_address {
             command.env("DBUS_SESSION_BUS_ADDRESS", address);
         }
-        let identity = account.identity();
+        let identity = account.identity()?;
         // SAFETY: the closure runs in the forked child before exec and only calls
         // libc identity functions with values prepared before the fork.
         unsafe {
             command.pre_exec(move || identity.become_user());
         }
-        info!("login step: starting the compositor");
         let mut compositor = command
             .spawn()
             .with_context(|| format!("cannot start {}", request.compositor.display()))?;
-        info!(
-            pid = compositor.id(),
-            "login step: compositor started, waiting for its socket"
-        );
         let socket = match request.socket_name {
             Some(name) => {
                 wait_for_named_socket(&runtime_dir, name, request.socket_timeout, &mut compositor)
@@ -456,10 +481,11 @@ impl PamLogin {
         self.check(code, "pam_acct_mgmt")
     }
 
-    fn open_session(&mut self) -> Result<()> {
+    fn open_session(&mut self, user: &str) -> Result<()> {
         // SAFETY: as above.
         let code = unsafe { libpam::pam_setcred(self.handle, libpam::PAM_ESTABLISH_CRED) };
         self.check(code, "pam_setcred")?;
+        ensure_account(user, &self.authenticated_user()?)?;
         // SAFETY: as above.
         let code = unsafe { libpam::pam_open_session(self.handle, 0) };
         self.check(code, "pam_open_session")?;
@@ -606,27 +632,50 @@ impl Account {
         })
     }
 
-    fn identity(&self) -> Identity {
-        Identity {
-            name: self.name.clone(),
+    fn identity(&self) -> Result<Identity> {
+        Ok(Identity {
+            groups: supplementary_groups(self.name.as_c_str(), self.gid)?,
             uid: self.uid,
             gid: self.gid,
-        }
+        })
     }
 }
 
-/// Group and id switch performed in the child before exec.
+/// Group and id switch performed in the child before exec. The groups are read in
+/// the parent: `getgrouplist` consults NSS, which is not safe after a fork.
 struct Identity {
-    name: CString,
     uid: u32,
     gid: u32,
+    groups: Vec<libc::gid_t>,
+}
+
+/// Groups of `name`, primary group included.
+fn supplementary_groups(name: &CStr, gid: u32) -> Result<Vec<libc::gid_t>> {
+    let mut capacity = 32;
+    loop {
+        let mut groups: Vec<libc::gid_t> = vec![0; capacity];
+        let mut count = i32::try_from(capacity).context("too many groups")?;
+        // SAFETY: `groups` has room for `capacity` entries, and `count` is updated
+        // with the number of groups the call found.
+        let result =
+            unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &raw mut count) };
+        let found = usize::try_from(count).context("a negative group count")?;
+        if result >= 0 {
+            groups.truncate(found);
+            return Ok(groups);
+        }
+        if capacity >= 65536 {
+            bail!("cannot list the groups of {}", name.to_string_lossy());
+        }
+        capacity = found.max(capacity * 2);
+    }
 }
 
 impl Identity {
     fn become_user(&self) -> io::Result<()> {
-        // SAFETY: plain libc identity calls with values prepared before the fork.
+        // SAFETY: plain libc identity calls over values prepared before the fork.
         unsafe {
-            if libc::initgroups(self.name.as_ptr(), self.gid) != 0 {
+            if libc::setgroups(self.groups.len(), self.groups.as_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::setgid(self.gid) != 0 {
@@ -908,7 +957,7 @@ fn spawn_session_bus(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    let identity = account.identity();
+    let identity = account.identity()?;
     // SAFETY: the closure runs in the forked child before exec and only calls
     // libc identity functions with values prepared before the fork.
     unsafe {
@@ -960,7 +1009,7 @@ fn is_socket(path: &Path) -> bool {
 fn check_runtime_dir(dir: &Path, uid: u32) -> Result<()> {
     let meta =
         fs::symlink_metadata(dir).with_context(|| format!("cannot read {}", dir.display()))?;
-    if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
+    if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
         bail!(
             "{} is not a private runtime directory of the account",
             dir.display()
@@ -1002,10 +1051,59 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        COMPOSITOR_STOP_TIMEOUT, ProcessEntry, SESSION_MARKER, Victim, check_runtime_dir,
-        end_marked, first_new_socket, is_socket_name, process_table, read_entry, stop_compositor,
-        unique_socket_name, wayland_sockets,
+        Account, COMPOSITOR_STOP_TIMEOUT, ProcessEntry, SESSION_MARKER, Victim, check_runtime_dir,
+        end_marked, ensure_account, first_new_socket, is_socket_name, merged_data_dirs,
+        process_table, read_entry, stop_compositor, unique_socket_name, wayland_sockets,
     };
+
+    #[test]
+    fn data_dirs_keep_the_pam_value_and_gain_the_snap_directory() {
+        assert_eq!(
+            merged_data_dirs(None),
+            "/usr/local/share:/usr/share:/var/lib/snapd/desktop"
+        );
+        assert_eq!(
+            merged_data_dirs(Some("")),
+            "/usr/local/share:/usr/share:/var/lib/snapd/desktop"
+        );
+        assert_eq!(
+            merged_data_dirs(Some("/opt/share:/usr/share")),
+            "/opt/share:/usr/share:/var/lib/snapd/desktop"
+        );
+        assert_eq!(
+            merged_data_dirs(Some("/usr/share:/var/lib/snapd/desktop")),
+            "/usr/share:/var/lib/snapd/desktop"
+        );
+    }
+
+    #[test]
+    fn a_session_is_only_opened_for_the_requested_account() {
+        assert!(ensure_account("uds", "uds").is_ok());
+        assert!(ensure_account("uds", "root").is_err());
+    }
+
+    #[test]
+    fn the_identity_keeps_the_primary_group() {
+        let account = Account::lookup("root").expect("root has an account");
+        let identity = account.identity().expect("the groups of root");
+        assert!(identity.groups.contains(&account.gid));
+    }
+
+    #[test]
+    fn the_runtime_directory_must_be_exactly_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("udsrp-runtime-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).expect("a test directory");
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode 0700");
+        assert!(check_runtime_dir(&dir, uid).is_ok());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1700)).expect("sticky mode");
+        assert!(check_runtime_dir(&dir, uid).is_err());
+        fs::remove_dir(&dir).expect("cleanup");
+    }
 
     /// Whether the process exists and is not a zombie.
     fn is_alive(pid: libc::pid_t) -> bool {

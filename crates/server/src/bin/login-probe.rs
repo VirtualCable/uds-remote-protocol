@@ -108,6 +108,7 @@ fn run() -> Result<()> {
         password: &password,
         compositor: &args.compositor,
         compositor_args: &compositor_args,
+        desktop: args.desktop,
         compositor_env: args.desktop.compositor_env(),
         socket_timeout: Duration::from_secs(30),
         session_bus: args.desktop.needs_session_bus(),
