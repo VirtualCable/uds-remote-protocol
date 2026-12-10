@@ -32,7 +32,9 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use transport::{EncryptedStream, TcpTransport, TransportError};
 
-use crate::broker::{ConnectionProvider, PqProvider, SessionGrant, SessionStats};
+use crate::broker::{
+    ConnectionProvider, PqProvider, SessionCredentials, SessionGrant, SessionStats,
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -183,7 +185,7 @@ fn serve_connection(
     runner: Arc<Runner>,
 ) -> Result<()> {
     let runtime = runtime()?;
-    let (mut stream, grant) = runtime.block_on(async {
+    let (mut stream, mut grant) = runtime.block_on(async {
         let socket =
             tokio::net::TcpStream::from_std(socket).context("adopting the client socket")?;
         handshake(
@@ -196,10 +198,11 @@ fn serve_connection(
     })?;
     info!(%peer, has_credentials = grant.credentials.is_some(), "ticket validated by the broker");
     let started = Instant::now();
+    let (logon, stop_grant) = split_grant(&mut grant);
     let _granted = GrantedSession {
         runtime: &runtime,
         runner: Arc::clone(&runner),
-        grant: grant.clone(),
+        grant: stop_grant,
         started,
     };
 
@@ -208,10 +211,7 @@ fn serve_connection(
     let channels = grant.channels;
     let display_policy = grant.display.as_ref();
     let video = grant.video.as_ref();
-    let credentials = grant
-        .credentials
-        .as_ref()
-        .context("the ticket carries no logon credentials")?;
+    let credentials = logon.context("the ticket carries no logon credentials")?;
 
     runtime.block_on(
         stream.send(
@@ -242,6 +242,7 @@ fn serve_connection(
         gid,
         bus_address,
     };
+    drop(credentials);
     info!(%peer, user = %account.user, "headless session ready");
 
     runtime.block_on(stream.send(
@@ -316,6 +317,20 @@ struct GrantedSession<'a> {
     runner: Arc<Runner>,
     grant: SessionGrant,
     started: Instant,
+}
+
+/// Takes the logon credentials out of a granted session: they go to the login and nowhere
+/// else. The copy that `GrantedSession` keeps for `stop` has none, since `stop` never reads
+/// the password.
+fn split_grant(grant: &mut SessionGrant) -> (Option<SessionCredentials>, SessionGrant) {
+    let logon = grant.credentials.take();
+    (logon, grant.clone())
+}
+
+/// A grant that is only going to be stopped does not need the logon password.
+fn stop_only(mut grant: SessionGrant) -> SessionGrant {
+    grant.credentials = None;
+    grant
 }
 
 impl Drop for GrantedSession<'_> {
@@ -423,7 +438,9 @@ async fn broker_start<P: ConnectionProvider + 'static>(
         Ok(grant) => {
             let key = grant.key;
             if let Some(late) = keep_grant(&slot, grant) {
-                provider.stop(&late, &SessionStats::default()).await;
+                provider
+                    .stop(&stop_only(late), &SessionStats::default())
+                    .await;
                 return;
             }
             Ok(key)
@@ -459,6 +476,7 @@ async fn settle_abandoned<P: ConnectionProvider + 'static>(
     grant: Option<SessionGrant>,
     task: Option<JoinHandle<()>>,
 ) {
+    let grant = grant.map(stop_only);
     if let Some(task) = task {
         let _ = task.await;
     }
@@ -672,6 +690,16 @@ mod handshake_tests {
     const TICKET: [u8; protocol::TICKET_LENGTH] = [b'a'; protocol::TICKET_LENGTH];
     const PEER: &str = "192.0.2.1";
 
+    /// A grant that carries logon credentials, as the broker sends them for a session.
+    fn grant_with_password() -> SessionGrant {
+        let payload = TicketPayload::from_value(serde_json::json!({
+            "version": 1,
+            "credentials": {"user": "u", "domain": "d", "password": "p"},
+        }))
+        .expect("a payload with logon credentials");
+        SessionGrant::from_payload(payload, KEY, None)
+    }
+
     /// Broker stand-in. It answers after `delay`, or refuses the ticket. When `gated`, a
     /// call is announced on `entered` and answered only after `release`. Counts its calls.
     struct FakeBroker {
@@ -682,6 +710,7 @@ mod handshake_tests {
         release: Notify,
         starts: AtomicUsize,
         stops: AtomicUsize,
+        stops_with_password: AtomicUsize,
     }
 
     impl FakeBroker {
@@ -694,6 +723,7 @@ mod handshake_tests {
                 release: Notify::new(),
                 starts: AtomicUsize::new(0),
                 stops: AtomicUsize::new(0),
+                stops_with_password: AtomicUsize::new(0),
             })
         }
 
@@ -726,12 +756,14 @@ mod handshake_tests {
             if self.refuse {
                 bail!("ticket refused");
             }
-            let payload = TicketPayload::from_value(serde_json::json!({ "version": 1 }))?;
-            Ok(SessionGrant::from_payload(payload, KEY, None))
+            Ok(grant_with_password())
         }
 
-        async fn stop(&self, _grant: &SessionGrant, _stats: &SessionStats) {
+        async fn stop(&self, grant: &SessionGrant, _stats: &SessionStats) {
             self.stops.fetch_add(1, Ordering::SeqCst);
+            if grant.credentials.is_some() {
+                self.stops_with_password.fetch_add(1, Ordering::SeqCst);
+            }
         }
 
         fn mode(&self) -> &'static str {
@@ -807,6 +839,11 @@ mod handshake_tests {
             assert!(slot.lock().expect("slot").grant.is_none());
         });
         assert_eq!(broker.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            broker.stops_with_password.load(Ordering::SeqCst),
+            0,
+            "the late grant is stopped without the logon password"
+        );
     }
 
     #[test]
@@ -910,6 +947,60 @@ mod handshake_tests {
         });
         assert_eq!(broker.starts.load(Ordering::SeqCst), 1);
         assert_eq!(broker.stops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_given_up_handshake_stops_the_grant_it_kept_without_the_logon_password() {
+        let broker = FakeBroker::answering(Duration::ZERO);
+        let slot = new_slot();
+        slot.lock().expect("slot").grant = Some(grant_with_password());
+
+        block_on(give_up(&broker, &slot));
+
+        assert_eq!(
+            broker.stops.load(Ordering::SeqCst),
+            1,
+            "the grant is stopped once"
+        );
+        assert_eq!(
+            broker.stops_with_password.load(Ordering::SeqCst),
+            0,
+            "and without the logon password"
+        );
+    }
+}
+
+#[cfg(test)]
+mod granted_session_tests {
+    use super::*;
+    use crate::broker::TicketPayload;
+
+    #[test]
+    fn the_password_leaves_the_grant_and_the_copy_kept_for_stop_has_none() {
+        let payload = TicketPayload::from_value(serde_json::json!({
+            "version": 1,
+            "credentials": {"user": "u", "domain": "d", "password": "p"},
+        }))
+        .expect("a payload with logon credentials");
+        let mut grant = SessionGrant::from_payload(payload, [7; 32], Some("stop-ticket".into()));
+
+        let (logon, kept) = split_grant(&mut grant);
+
+        assert_eq!(logon.expect("the logon credentials").password, "p");
+        assert!(
+            grant.credentials.is_none(),
+            "the grant no longer holds the password"
+        );
+        assert!(
+            kept.credentials.is_none(),
+            "the copy kept for stop has no password"
+        );
+        assert_eq!(kept.key, [7; 32]);
+        assert_eq!(
+            kept.notify.as_deref(),
+            Some("stop-ticket"),
+            "stop keeps its ticket"
+        );
     }
 }
 
