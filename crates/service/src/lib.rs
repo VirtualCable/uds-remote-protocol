@@ -19,6 +19,8 @@ mod console_fsm;
 mod credprov;
 #[cfg(windows)]
 mod install;
+#[cfg(unix)]
+pub mod linux_runner;
 #[cfg(windows)]
 mod listener;
 #[cfg(windows)]

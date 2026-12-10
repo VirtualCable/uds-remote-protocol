@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+// Authors: Andres Schumann, aschumann at virtualcable dot es
 
 //! Socket handoff (§18.32): rebuilds in this process a TCP socket that the
 //! orchestrator service accepted, validated and duplicated with
@@ -10,6 +11,7 @@
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpStream;
+#[cfg(windows)]
 use windows::Win32::Networking::WinSock::{
     AF_INET, IPPROTO_TCP, SOCK_STREAM, WSA_FLAG_OVERLAPPED, WSADATA, WSAPROTOCOL_INFOW, WSASocketW,
     WSAStartup,
@@ -17,6 +19,7 @@ use windows::Win32::Networking::WinSock::{
 
 /// Rebuilds the connected socket from the opaque `WSAPROTOCOL_INFO` blob the
 /// service passed in the agent config frame.
+#[cfg(windows)]
 pub fn reconstruct_tcp(blob: &[u8]) -> Result<TcpStream> {
     if blob.len() != size_of::<WSAPROTOCOL_INFOW>() {
         bail!(
@@ -66,6 +69,24 @@ pub fn reconstruct_tcp(blob: &[u8]) -> Result<TcpStream> {
     use std::os::windows::io::FromRawSocket;
     // SAFETY: `socket` is a live, connected socket owned by this process.
     let std_stream = unsafe { std::net::TcpStream::from_raw_socket(socket.0 as u64) };
+    std_stream
+        .set_nonblocking(true)
+        .context("set_nonblocking")?;
+    TcpStream::from_std(std_stream).context("tokio TcpStream from std")
+}
+
+/// Rebuilds the connected socket from the descriptor the service left open
+/// as fd 3 for this process; the blob carries that number, little-endian.
+#[cfg(unix)]
+pub fn reconstruct_tcp(blob: &[u8]) -> Result<TcpStream> {
+    use std::os::unix::io::FromRawFd;
+    if blob.len() != 4 {
+        bail!("socket info blob is {} bytes, expected 4", blob.len());
+    }
+    let fd = i32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+    // SAFETY: the service dup2'd its accepted socket onto this descriptor
+    // before exec; nothing else in this process owns it.
+    let std_stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
     std_stream
         .set_nonblocking(true)
         .context("set_nonblocking")?;

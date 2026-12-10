@@ -2,12 +2,14 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+// Authors: Andres Schumann, aschumann at virtualcable dot es
 
 //! Development server: serves a synthetic moving test pattern or a real
 //! desktop capture (DXGI, Windows) over the protocol.
 //!
 //! Usage: `server --key <hex64> [--ticket <hex96>] [--bind host:port]
-//!                 [--source synthetic|dxgi] [--output N | --output-name SUBSTR]
+//!                 [--source synthetic|dxgi|wayland|mutter] [--output N | --output-name SUBSTR]
+//!                 [--wayland-restore-token PATH]
 //!                 [--preset NAME] [--bitrate KBPS]
 //!                 [--width N] [--height N] [--fps N] [--max-frames N]
 //!                 [--audio-preset NAME] [--audio-source auto|synthetic|uds-loopback|wasapi]
@@ -79,6 +81,9 @@ struct Args {
     key: [u8; consts::KEY_LENGTH],
     ticket: Option<[u8; protocol::TICKET_LENGTH]>,
     source: String,
+    /// Where the Wayland portal's restore token is kept; `None` uses the
+    /// per-user state directory. Only read with `--source wayland`.
+    wayland_restore_token: Option<std::path::PathBuf>,
     output: server::capture::OutputSelector,
     preset: String,
     /// Codec-ladder sensitivity overrides ("k=v,..."; empty = defaults).
@@ -150,6 +155,7 @@ fn parse_args() -> Result<Args> {
         key: [0; consts::KEY_LENGTH],
         ticket: None,
         source: "synthetic".to_string(),
+        wayland_restore_token: None,
         output: server::capture::OutputSelector::Index(0),
         // Lab default: raw is debug-only (refused by release builds), so the
         // release default is the adaptive ladder like any real deployment.
@@ -335,6 +341,9 @@ fn parse_args() -> Result<Args> {
             }
             "--ticket" => args.ticket = Some(protocol::hex::decode(&value)?),
             "--source" => args.source = value,
+            "--wayland-restore-token" => {
+                args.wayland_restore_token = Some(std::path::PathBuf::from(value));
+            }
             "--output" => {
                 let n: u32 = value.parse().context("bad --output")?;
                 args.output = server::capture::OutputSelector::Index(n);
@@ -804,6 +813,7 @@ fn spawn_capture(
     args: &Args,
     fps_shared: Arc<AtomicU32>,
     clock_start: Instant,
+    wayland: Option<WaylandCapturePart>,
 ) -> (
     mpsc::Receiver<CaptureMsg>,
     std::thread::JoinHandle<()>,
@@ -818,7 +828,7 @@ fn spawn_capture(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
-        let mut source = match Source::new(&kind, &output, width, height, &stop_thread) {
+        let mut source = match Source::new(&kind, &output, width, height, &stop_thread, wayland) {
             Ok(s) => s,
             Err(e) => {
                 let _ = tx.blocking_send(CaptureMsg::Ready(Err(e)));
@@ -1013,8 +1023,14 @@ fn start_capture(
     rx_slot: &mut Option<mpsc::Receiver<CaptureMsg>>,
     handle_slot: &mut Option<std::thread::JoinHandle<()>>,
     stop_slot: &mut Option<Arc<AtomicBool>>,
+    wayland_slot: &mut Option<WaylandCapturePart>,
 ) {
-    let (rx, handle, stop) = spawn_capture(args, Arc::clone(fps_shared), clock_start);
+    let (rx, handle, stop) = spawn_capture(
+        args,
+        Arc::clone(fps_shared),
+        clock_start,
+        wayland_slot.take(),
+    );
     *rx_slot = Some(rx);
     *handle_slot = Some(handle);
     *stop_slot = Some(stop);
@@ -1480,10 +1496,13 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
                 );
                 None
             }
-            // Builds without a real backend (lab on other platforms) keep
-            // the synthetic source as the only option.
+            // Builds without a real backend must not stream the two-tone
+            // generator to a user either: audio stays disabled.
             #[cfg(not(all(windows, feature = "windows-capture")))]
-            Some(synthetic())
+            {
+                warn!("no audio backend on this platform; audio disabled");
+                None
+            }
         }
         other => {
             warn!(%other, "unknown audio source; audio disabled");
@@ -2148,6 +2167,78 @@ async fn handle_encoded(
     Ok(frame_id.wrapping_add(1))
 }
 
+/// Capture and injector of a session opened with `--source wayland`; both are
+/// `None` for every other source.
+type WaylandParts = (
+    Option<WaylandCapturePart>,
+    Option<Box<dyn server::input::InputInjector>>,
+);
+
+/// Opens the Wayland portal session (consent dialog included) on a blocking
+/// thread, so the async session loop keeps running while the user answers it.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+async fn open_wayland(args: &Args) -> Result<WaylandParts> {
+    #[cfg(feature = "wayland-headless")]
+    if args.source == "wayland-headless" {
+        return open_headless();
+    }
+    if args.source == "mutter" {
+        return open_mutter().await;
+    }
+    if args.source != "wayland" {
+        return Ok((None, None));
+    }
+    let restore_token_path = match &args.wayland_restore_token {
+        Some(path) => path.clone(),
+        None => server::wayland::default_restore_token_path().context(
+            "no per-user state directory for the portal restore token; pass --wayland-restore-token",
+        )?,
+    };
+    let options = server::wayland::WaylandOptions { restore_token_path };
+    let session = tokio::task::spawn_blocking(move || server::wayland::open(&options))
+        .await
+        .context("the Wayland session task stopped")??;
+    let injector: Box<dyn server::input::InputInjector> = Box::new(session.injector);
+    Ok((Some(Box::new(session.capture)), Some(injector)))
+}
+
+/// Opens the headless compositor session the service started for this user:
+/// capture and input both go through the compositor's own Wayland protocols.
+#[cfg(all(target_os = "linux", feature = "wayland-headless"))]
+fn open_headless() -> Result<WaylandParts> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_string());
+    let socket = std::path::PathBuf::from(runtime_dir).join(display);
+    let capture: WaylandCapturePart = Box::new(
+        server::wayland::headless::HeadlessSession::connect(&socket)?,
+    );
+    let injector: Box<dyn server::input::InputInjector> = Box::new(
+        server::wayland::headless::HeadlessSession::connect(&socket)?,
+    );
+    Ok((Some(capture), Some(injector)))
+}
+
+/// Opens the GNOME Shell session the runner started for this user, through its
+/// ScreenCast and RemoteDesktop services on the session bus.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+async fn open_mutter() -> Result<WaylandParts> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let (capture, injector) = tokio::task::spawn_blocking(move || {
+        server::wayland::mutter::open(std::path::Path::new(&runtime_dir))
+    })
+    .await
+    .context("the GNOME session task stopped")??;
+    let capture: WaylandCapturePart = Box::new(capture);
+    let injector: Box<dyn server::input::InputInjector> = Box::new(injector);
+    Ok((Some(capture), Some(injector)))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+async fn open_wayland(args: &Args) -> Result<WaylandParts> {
+    let _ = args;
+    Ok((None, None))
+}
+
 /// Real injection on Windows (`SendInput`), logging elsewhere (§10).
 #[cfg(all(windows, feature = "windows-capture"))]
 fn new_injector() -> Box<dyn server::input::InputInjector> {
@@ -2605,6 +2696,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
     let mut frame_rx: Option<mpsc::Receiver<CaptureMsg>> = None;
     let mut frame_handle: Option<std::thread::JoinHandle<()>> = None;
     let mut capture_stop: Option<Arc<AtomicBool>> = None;
+    let (mut wayland_capture, wayland_injector) = open_wayland(args).await?;
     // Secure desktop watch (§18.41): spawned BEFORE capture starts so its
     // initial state reaches both us and the service's secure-event mirror
     // even when the console is already locked at connect time (the service
@@ -2658,6 +2750,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
             &mut frame_rx,
             &mut frame_handle,
             &mut capture_stop,
+            &mut wayland_capture,
         );
     }
     // Both capture paths report Ready before the first frame. The helper
@@ -2821,7 +2914,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
         last_keyframe_req: None,
         last_lock_req: None,
         allow_lock: args.allow_lock,
-        injector: new_injector(),
+        injector: wayland_injector.unwrap_or_else(new_injector),
         video_ceiling_kbps: video_ceiling_kbps(args, width, height),
         keyframe_interval: KEYFRAME_SAFETY_INTERVAL,
         audio_ceiling_kbps,
@@ -2947,6 +3040,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
                                         &mut frame_rx,
                                         &mut frame_handle,
                                         &mut capture_stop,
+                                        &mut wayland_capture,
                                     );
                                     resize_pending = Some(Instant::now());
                                 } else {
@@ -3183,6 +3277,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
                         &mut frame_rx,
                         &mut frame_handle,
                         &mut capture_stop,
+                        &mut wayland_capture,
                     );
                     resize_pending = None;
                 }
@@ -3320,6 +3415,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
                                     &mut frame_rx,
                                     &mut frame_handle,
                                     &mut capture_stop,
+                                    &mut wayland_capture,
                                 );
                             }
                         }
@@ -3402,6 +3498,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
                                 &mut frame_rx,
                                 &mut frame_handle,
                                 &mut capture_stop,
+                                &mut wayland_capture,
                             );
                             legs.send_control(&ControlMessage::SecureDesktop { active: false }.encode()?).await?;
                         }
@@ -4441,7 +4538,20 @@ enum Source {
         /// Keeps the last captured frame alive so the encoder can borrow it.
         last: Option<server::capture::CapturedFrame>,
     },
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    Wayland {
+        source: Box<dyn server::capture::FrameSource + Send>,
+        /// Keeps the last captured frame alive so the encoder can borrow it.
+        last: Option<server::capture::CapturedFrame>,
+    },
 }
+
+/// The Wayland portal capture handed from the session setup to the capture
+/// thread. Taken once: a restarted capture needs a new portal session.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+type WaylandCapturePart = Box<dyn server::capture::FrameSource + Send>;
+#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+type WaylandCapturePart = std::convert::Infallible;
 
 impl Source {
     fn new(
@@ -4450,9 +4560,12 @@ impl Source {
         width: u32,
         height: u32,
         stop: &Arc<AtomicBool>,
+        wayland: Option<WaylandCapturePart>,
     ) -> Result<Self> {
         let _ = selector; // used only by the Windows DXGI arm
         let _ = stop; // used only by the Windows DXGI arm
+        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        let _ = wayland; // used only by the Linux Wayland arm
         match kind {
             "synthetic" => Ok(Self::Synthetic(SyntheticSource::new(width, height))),
             #[cfg(all(windows, feature = "windows-capture"))]
@@ -4461,8 +4574,15 @@ impl Source {
                 source.set_stop(Arc::clone(stop));
                 Ok(Self::Dxgi { source, last: None })
             }
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            "wayland" | "wayland-headless" | "mutter" => match wayland {
+                Some(source) => Ok(Self::Wayland { source, last: None }),
+                None => bail!(
+                    "the Wayland portal session is not open; a restarted capture needs a new one"
+                ),
+            },
             other => bail!(
-                "unknown or unavailable source: {other} (dxgi requires Windows + windows-capture feature)"
+                "unknown or unavailable source: {other} (dxgi needs Windows + windows-capture; wayland needs Linux + the wayland feature)"
             ),
         }
     }
@@ -4476,6 +4596,8 @@ impl Source {
                 use server::capture::FrameSource as _;
                 source.dimensions()
             }
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            Self::Wayland { source, .. } => source.dimensions(),
         }
     }
 
@@ -4506,6 +4628,19 @@ impl Source {
                     _ => Ok(None),
                 }
             }
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            Self::Wayland { source, last } => {
+                *last = source.next_frame(timeout)?;
+                match last {
+                    Some(f) if !f.dirty_rects.is_empty() => Ok(Some(codec::VideoFrame {
+                        width: f.width,
+                        height: f.height,
+                        stride: f.stride,
+                        data: &f.data,
+                    })),
+                    _ => Ok(None),
+                }
+            }
         }
     }
 
@@ -4519,6 +4654,8 @@ impl Source {
                 use server::capture::FrameSource as _;
                 source.take_cursor_update()
             }
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            Self::Wayland { .. } => None,
         }
     }
 }
@@ -4570,12 +4707,18 @@ async fn run() -> Result<()> {
         getrandom::fill(&mut t).map_err(|e| anyhow::anyhow!("ticket generation: {e}"))?;
         t
     };
-    println!("ticket: {}", protocol::hex::encode(&ticket));
+    // A handed-off ticket is a bearer secret: the service's log must not carry it.
+    if args.handoff.is_none() {
+        println!("ticket: {}", protocol::hex::encode(&ticket));
+    }
 
     // Handoff mode (§18.32): the service already accepted and validated the
     // client connection; we rebuild the socket and serve exactly one
     // session, then exit.
-    #[cfg(all(windows, feature = "windows-capture"))]
+    #[cfg(any(
+        all(windows, feature = "windows-capture"),
+        all(target_os = "linux", feature = "wayland-headless")
+    ))]
     if let Some(handoff) = args.handoff.take() {
         let stream_tokio = server::handoff::reconstruct_tcp(&handoff.socket_info)
             .context("rebuilding the handed-off socket")?;
@@ -4607,7 +4750,10 @@ async fn run() -> Result<()> {
         serve_stream(stream, &ticket, &args.key, &args).await?;
         return Ok(());
     }
-    #[cfg(not(all(windows, feature = "windows-capture")))]
+    #[cfg(not(any(
+        all(windows, feature = "windows-capture"),
+        all(target_os = "linux", feature = "wayland-headless")
+    )))]
     if args.handoff.is_some() {
         anyhow::bail!("socket handoff is only supported on Windows");
     }
@@ -4681,6 +4827,7 @@ mod encoder_policy_tests {
             spool: None,
             printer_spool: None,
             stats_csv: None,
+            wayland_restore_token: None,
             allow_lock: false,
             wallpaper_off: false,
             handoff: None,
