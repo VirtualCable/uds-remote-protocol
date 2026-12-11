@@ -8,7 +8,9 @@
 //! [`AudioSource`] is the seam between the encoder loop and the capture
 //! backends: [`SyntheticSource`] (two-tone generator, every platform) and
 //! `audio_wasapi::WasapiLoopbackSource` (real desktop loopback, Windows with
-//! the `windows-capture` feature). The format adaptation they share (f32→i16
+//! the `windows-capture` feature) and `audio_pipewire::PipeWireLoopbackSource`
+//! (sink monitor, Linux with the `wayland` feature). The format adaptation
+//! they share (f32→i16
 //! conversion, remix, resampling, capture ring) lives in `codec::audio_dsp`.
 //!
 //! [`SilenceGate`] implements the PoC-level DTX policy (§9.1): frames that

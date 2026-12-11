@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Janier Rodríguez, jrodriguez at virtualcable dot es
+// Authors: Andres Schumann, aschumann at virtualcable dot es
 
 //! PipeWire loopback capture source (Linux): records the monitor of the
 //! session's default sink. A PipeWire thread converts every buffer into a
@@ -9,7 +10,7 @@
 //! silence, like the WASAPI source.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ use spa::pod::Pod;
 use tracing::{debug, info, warn};
 
 use super::audio::AudioSource;
+use crate::wayland::capture::PIPEWIRE_INIT;
 
 /// Ring capacity: overflow drops the oldest samples.
 const RING_MS: usize = 500;
@@ -37,6 +39,16 @@ const PRIME_MS: usize = 60;
 const UNDERRUN_WARN_SAMPLES: u64 = 480_000;
 
 const UNDERRUN_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// Longest wait for a capture thread that has been asked to quit.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long `new` waits for a format. A sink that never negotiates means
+/// there is nothing to capture.
+const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long `PwWorker::spawn` waits for the loop thread to finish its setup.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// [`AudioSource`] fed by the monitor of the default PipeWire sink.
 pub struct PipeWireLoopbackSource {
@@ -55,14 +67,37 @@ pub struct PipeWireLoopbackSource {
 }
 
 impl PipeWireLoopbackSource {
-    /// Connects to the session's PipeWire daemon and starts capturing. Fails
-    /// when there is no daemon to talk to (e.g. a headless session).
+    /// Connects to the session's PipeWire daemon and starts capturing the
+    /// default sink. Fails when there is no daemon to talk to (e.g. a headless
+    /// session) or when no sink negotiates a format in time.
     pub fn new(sample_rate: u32, channels: u8, frame_samples: usize) -> Result<Self> {
+        Self::start(None, sample_rate, channels, frame_samples)
+    }
+
+    /// Starts capturing the monitor of the sink named `target`, or of the
+    /// default sink when `target` is `None`.
+    fn start(
+        target: Option<&str>,
+        sample_rate: u32,
+        channels: u8,
+        frame_samples: usize,
+    ) -> Result<Self> {
         let detached = Self::detached(sample_rate, channels, frame_samples)?;
         let ring = Arc::clone(&detached.ring);
+        let target = target.map(str::to_owned);
+        let (negotiated_tx, negotiated_rx) = sync_channel(1);
         let worker = PwWorker::spawn("udsrp-pw-audio", move |mainloop, core| {
-            connect_loopback(mainloop, core, ring, sample_rate, channels)
+            connect_loopback(
+                mainloop,
+                core,
+                ring,
+                sample_rate,
+                channels,
+                target.as_deref(),
+                negotiated_tx,
+            )
         })?;
+        await_negotiation(&negotiated_rx, NEGOTIATION_TIMEOUT)?;
         info!(sample_rate, channels, "PipeWire loopback capture started");
         Ok(Self {
             capturing: worker.running(),
@@ -92,10 +127,14 @@ impl PipeWireLoopbackSource {
         })
     }
 
-    fn note_underrun(&mut self, missing: usize) {
+    /// Counts the silence emitted for `missing` samples. Only starvation after
+    /// the first priming is worth a warning: the ring filling up at start is
+    /// expected.
+    fn note_underrun(&mut self, missing: usize, warn: bool) {
         self.underrun_samples += missing as u64;
-        if self.last_underrun_warn == 0
-            || self.underrun_samples - self.last_underrun_warn >= UNDERRUN_WARN_SAMPLES
+        if warn
+            && (self.last_underrun_warn == 0
+                || self.underrun_samples - self.last_underrun_warn >= UNDERRUN_WARN_SAMPLES)
         {
             warn!(
                 missing,
@@ -163,8 +202,9 @@ impl AudioSource for PipeWireLoopbackSource {
             out.len()
         );
         self.report_underruns();
+        let was_primed = self.primed;
         if !self.take_frame(out) {
-            self.note_underrun(out.len());
+            self.note_underrun(out.len(), was_primed);
             if !self.capturing.load(Ordering::Relaxed) {
                 bail!("PipeWire capture thread ended");
             }
@@ -178,6 +218,7 @@ struct LoopbackData {
     pipeline: Option<DevicePipeline>,
     out_rate: u32,
     out_channels: u8,
+    negotiated: SyncSender<()>,
 }
 
 fn connect_loopback(
@@ -186,13 +227,18 @@ fn connect_loopback(
     ring: Arc<Mutex<CaptureRing>>,
     rate: u32,
     channels: u8,
+    target: Option<&str>,
+    negotiated: SyncSender<()>,
 ) -> Result<StreamGuard<LoopbackData>> {
-    let props = properties! {
+    let mut props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Music",
         *pw::keys::STREAM_CAPTURE_SINK => "true",
     };
+    if let Some(target) = target {
+        props.insert(*pw::keys::TARGET_OBJECT, target);
+    }
     let stream = pw::stream::StreamRc::new(core, "udsrp-audio", props)
         .context("cannot create the PipeWire audio stream")?;
     let data = LoopbackData {
@@ -200,6 +246,7 @@ fn connect_loopback(
         pipeline: None,
         out_rate: rate,
         out_channels: channels,
+        negotiated,
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
@@ -244,6 +291,9 @@ fn on_loopback_format(
     data.pipeline = negotiated_pipeline(&info, data.out_channels, data.out_rate)
         .inspect_err(|e| warn!("unusable PipeWire audio format: {e:#}"))
         .ok();
+    if data.pipeline.is_some() {
+        let _ = data.negotiated.try_send(());
+    }
 }
 
 fn on_loopback_buffer(stream: &pw::stream::Stream, data: &mut LoopbackData) {
@@ -355,10 +405,12 @@ pub(crate) fn quit_when_lost<D>(
     }
 }
 
-/// Keeps a stream and its listener alive for as long as the loop runs.
+/// Keeps a stream and its listener alive for as long as the loop runs. The
+/// listener is declared first because fields drop in declaration order: it
+/// must be removed before the stream it hooks into is destroyed.
 pub(crate) struct StreamGuard<D> {
-    pub(crate) _stream: pw::stream::StreamRc,
     pub(crate) _listener: pw::stream::StreamListener<D>,
+    pub(crate) _stream: pw::stream::StreamRc,
 }
 
 /// A PipeWire main loop on its own thread. Dropping it stops and joins it.
@@ -375,7 +427,7 @@ impl PwWorker {
     where
         F: FnOnce(&pw::main_loop::MainLoopRc, pw::core::CoreRc) -> Result<G> + Send + 'static,
     {
-        pw::init();
+        PIPEWIRE_INIT.call_once(pw::init);
         let (quit, quit_rx) = pw::channel::channel();
         let running = Arc::new(AtomicBool::new(true));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -392,10 +444,15 @@ impl PwWorker {
             running,
             thread: Some(thread),
         };
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(SETUP_TIMEOUT) {
             Ok(Ok(())) => Ok(worker),
             Ok(Err(e)) => Err(e),
-            Err(_) => bail!("the PipeWire audio thread died during setup"),
+            Err(RecvTimeoutError::Timeout) => {
+                bail!("PipeWire setup did not finish within {SETUP_TIMEOUT:?}")
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                bail!("the PipeWire audio thread died during setup")
+            }
         }
     }
 
@@ -404,11 +461,37 @@ impl PwWorker {
     }
 }
 
+/// Joins a capture thread already asked to quit, for at most
+/// [`JOIN_TIMEOUT`]: a hung daemon must not hang the session. A thread still
+/// running after that is left to finish on its own.
+fn join_bounded(thread: JoinHandle<()>) {
+    let started = Instant::now();
+    while !thread.is_finished() && started.elapsed() < JOIN_TIMEOUT {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if thread.is_finished() {
+        let _ = thread.join();
+    } else {
+        warn!("PipeWire audio thread did not stop within {JOIN_TIMEOUT:?}; leaving it behind");
+    }
+}
+
+/// Waits for the capture to report a negotiated format, for at most `timeout`.
+fn await_negotiation(negotiated: &Receiver<()>, timeout: Duration) -> Result<()> {
+    match negotiated.recv_timeout(timeout) {
+        Ok(()) => Ok(()),
+        Err(RecvTimeoutError::Timeout) => {
+            bail!("no audio format negotiated within {timeout:?}; is there a sink to capture?")
+        }
+        Err(RecvTimeoutError::Disconnected) => bail!("PipeWire audio stream ended during setup"),
+    }
+}
+
 impl Drop for PwWorker {
     fn drop(&mut self) {
         let _ = self.quit.send(());
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            join_bounded(thread);
         }
     }
 }
@@ -443,8 +526,11 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
+    use std::process::Command;
 
     fn source_with(samples: &[i16]) -> PipeWireLoopbackSource {
         let source = PipeWireLoopbackSource::detached(48_000, 2, 960).unwrap();
@@ -632,5 +718,155 @@ mod tests {
             assert_eq!(parsed.rate(), 48_000);
             assert_eq!(parsed.channels(), u32::from(channels));
         }
+    }
+
+    /// Runs its closure when dropped, so cleanup survives an early `?`.
+    struct OnDrop<F: FnMut()>(F);
+
+    impl<F: FnMut()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    /// A 2 s stereo WAV with a 440 Hz tone at 30 % of full scale.
+    fn tone_wav(rate: u32) -> Vec<u8> {
+        let frames = rate as usize * 2;
+        let mut pcm = Vec::with_capacity(frames * 4);
+        for n in 0..frames {
+            let phase = 2.0 * PI * 440.0 * n as f64 / f64::from(rate);
+            let sample = (phase.sin() * 0.3 * f64::from(i16::MAX)) as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        wav
+    }
+
+    /// Goertzel power of `freq` in `samples`: large when the tone is there.
+    fn goertzel_power(samples: &[f64], rate: u32, freq: f64) -> f64 {
+        let coeff = 2.0 * (2.0 * PI * freq / f64::from(rate)).cos();
+        let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+        for &x in samples {
+            let s0 = x + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        s1 * s1 + s2 * s2 - coeff * s1 * s2
+    }
+
+    /// The default sink's monitor connects (a format is negotiated within the
+    /// timeout) and keeps its thread alive while nothing plays.
+    #[test]
+    #[ignore = "needs a live PipeWire session"]
+    fn the_default_sink_monitor_connects_and_stays_up() -> Result<()> {
+        let mut source = PipeWireLoopbackSource::new(48_000, 2, 960)?;
+        let mut frame = vec![0i16; 960 * 2];
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1000) {
+            source.fill_frame(&mut frame)?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!(
+            "default monitor: {} underrun samples in 1 s",
+            source.underrun_samples
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn negotiation_succeeds_once_the_format_is_signalled() {
+        let (tx, rx) = sync_channel(1);
+        tx.send(()).unwrap();
+        assert!(await_negotiation(&rx, Duration::from_millis(50)).is_ok());
+    }
+
+    #[test]
+    fn negotiation_gives_up_when_no_format_arrives() {
+        let (_tx, rx) = sync_channel::<()>(1);
+        let started = Instant::now();
+        let err = await_negotiation(&rx, Duration::from_millis(50)).unwrap_err();
+        assert!(err.to_string().contains("no audio format negotiated"));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn negotiation_fails_when_the_stream_is_gone() {
+        let (tx, rx) = sync_channel::<()>(1);
+        drop(tx);
+        assert!(await_negotiation(&rx, Duration::from_millis(50)).is_err());
+    }
+
+    /// Plays a 440 Hz tone into a temporary null sink and checks that the
+    /// capture of that sink hears it. Needs a live PipeWire session with
+    /// `pactl` and `pw-play`; it loads and unloads a module on the way.
+    #[test]
+    #[ignore = "needs a live PipeWire session with pactl and pw-play"]
+    fn captures_a_tone_played_into_a_sink() -> Result<()> {
+        const RATE: u32 = 48_000;
+        const FRAME: usize = 960;
+        let sink = format!("udsrp_probe_{}", std::process::id());
+        let loaded = Command::new("pactl")
+            .args(["load-module", "module-null-sink"])
+            .arg(format!("sink_name={sink}"))
+            .output()
+            .context("cannot run pactl")?;
+        anyhow::ensure!(loaded.status.success(), "pactl could not load a null sink");
+        let module_id = String::from_utf8_lossy(&loaded.stdout).trim().to_owned();
+        let _unload = OnDrop(|| {
+            let _ = Command::new("pactl")
+                .args(["unload-module", &module_id])
+                .status();
+        });
+
+        let dir = tempfile::tempdir()?;
+        let wav = dir.path().join("tone.wav");
+        std::fs::write(&wav, tone_wav(RATE))?;
+        let mut player = Command::new("pw-play")
+            .arg("--target")
+            .arg(&sink)
+            .arg(&wav)
+            .spawn()
+            .context("cannot run pw-play")?;
+        let _stop_player = OnDrop(move || {
+            let _ = player.kill();
+            let _ = player.wait();
+        });
+
+        let mut source = PipeWireLoopbackSource::start(Some(&sink), RATE, 2, FRAME)?;
+        let mut frame = vec![0i16; FRAME * 2];
+        let mut left = Vec::new();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1500) {
+            source.fill_frame(&mut frame)?;
+            left.extend(frame.as_chunks::<2>().0.iter().map(|s| f64::from(s[0])));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let rms = (left.iter().map(|s| s * s).sum::<f64>() / left.len() as f64).sqrt();
+        let tone = goertzel_power(&left, RATE, 440.0);
+        let other = goertzel_power(&left, RATE, 1000.0);
+        eprintln!(
+            "captured {} frames, rms {rms:.0}, 440 Hz power {tone:.3e}, 1 kHz power {other:.3e}",
+            left.len() / FRAME
+        );
+        anyhow::ensure!(rms > 500.0, "captured silence (rms {rms:.1})");
+        anyhow::ensure!(
+            tone > 100.0 * other,
+            "the 440 Hz tone is not in the capture"
+        );
+        Ok(())
     }
 }

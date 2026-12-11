@@ -24,7 +24,7 @@ use crate::capture::{CapturedFrame, Rect};
 const FALLBACK_SIZE: (u32, u32) = (1920, 1080);
 const MAX_SIZE: u32 = 16384;
 
-static PIPEWIRE_INIT: Once = Once::new();
+pub(crate) static PIPEWIRE_INIT: Once = Once::new();
 
 /// A running PipeWire consumer. Dropping it stops the loop and joins the thread.
 pub struct PipeWireCapture {

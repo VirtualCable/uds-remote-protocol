@@ -22,15 +22,22 @@ VOLUME=${VOLUME:-udsrp-target-linux}
 FEATURES=${FEATURES:-wayland,wayland-headless,ladder,vp9,jpeg}
 
 cd "$(dirname "$0")"
-docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" .
+# docker build reuses cached layers, so running it every time keeps the image
+# in step with the Dockerfile.
+docker build -t "$IMAGE" .
 
 PROJECT_DIR=$(cd ../.. && pwd)
 OUT_DIR=$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE")
 
-docker run --rm -e CARGO_BUILD_JOBS="$JOBS" -e CARGO_HOME=/out/.cargo \
+docker run --rm \
+    -e CARGO_BUILD_JOBS="$JOBS" -e CARGO_HOME=/out/.cargo \
+    -e PROFILE="$PROFILE" -e OUT_DIR="$OUT_DIR" -e FEATURES="$FEATURES" \
+    -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -v "$PROJECT_DIR:/crate" -v "$VOLUME:/out" "$IMAGE" \
-    sh -c "cargo build --profile $PROFILE -p server --features $FEATURES --bins \
-        && cargo build --profile $PROFILE -p service --bins \
-        && mkdir -p target-linux/$PROFILE \
-        && find /out/$OUT_DIR -maxdepth 1 -type f -executable -exec cp {} target-linux/$PROFILE/ \; \
-        && chown -R $(id -u):$(id -g) target-linux"
+    sh -c 'cargo build --locked --profile "$PROFILE" -p server --features "$FEATURES" --bins \
+        && cargo build --locked --profile "$PROFILE" -p service --bins \
+        && mkdir -p "target-linux/$PROFILE" \
+        && for bin in server login-probe udsrp-service; do \
+             cp "/out/$OUT_DIR/$bin" "target-linux/$PROFILE/"; \
+           done \
+        && chown -R "$HOST_UID:$HOST_GID" target-linux'
