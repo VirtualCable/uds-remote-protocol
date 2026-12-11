@@ -12,8 +12,8 @@
 //!                 [--wayland-restore-token PATH]
 //!                 [--preset NAME] [--bitrate KBPS]
 //!                 [--width N] [--height N] [--fps N] [--max-frames N]
-//!                 [--audio-preset NAME] [--audio-source auto|synthetic|uds-loopback|wasapi]
-//!                 [--no-audio] [--mic-sink null|uds|wav:PATH] [--cam-sink null|raw:PATH] [--allow-lock]`
+//!                 [--audio-preset NAME] [--audio-source auto|synthetic|uds-loopback|wasapi|pipewire]
+//!                 [--no-audio] [--mic-sink null|uds|pipewire|wav:PATH] [--cam-sink null|raw:PATH] [--allow-lock]`
 //!
 //! `--preset` is a name from `codec::PRESETS` (e.g. `raw`, `vp9-balanced`),
 //! `ladder`, or the abstract alias `h264` (forced hardware H.264 leg, no
@@ -43,6 +43,7 @@
 //! test client with `--ticket`.
 //!
 //! Audio-in (§9.2): `--mic-sink uds` feeds the udsaudio virtual microphone,
+//! `--mic-sink pipewire` the "UDS Mic" PipeWire source (Linux),
 //! `--mic-sink wav:PATH` records the client microphone to a
 //! WAV file (48 kHz mono) and announces audio-in support to the client; the
 //! default `null` keeps audio-in off (no announcement, packets discarded).
@@ -1420,7 +1421,8 @@ fn spawn_audio(
 /// tones would be pure noise for a real user, so audio is disabled instead
 /// (§18.79). An explicit `wasapi` that cannot start also disables audio
 /// with a loud error — a silently-fake source would hide the
-/// misconfiguration.
+/// misconfiguration. On Linux `pipewire` (and `auto`) captures the monitor
+/// of the session's default sink.
 fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn AudioSource>> {
     let synthetic = || {
         Box::new(server::audio::SyntheticSource::new(
@@ -1463,6 +1465,13 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
     };
     match kind {
         "synthetic" => Some(synthetic()),
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        "pipewire" => pipewire_loopback(preset, true),
+        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        "pipewire" => {
+            error!("--audio-source pipewire needs Linux with the wayland feature; audio disabled");
+            None
+        }
         #[cfg(all(windows, feature = "windows-capture"))]
         "uds-loopback" => uds_loopback(true),
         #[cfg(all(windows, feature = "windows-capture"))]
@@ -1496,9 +1505,16 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
                 );
                 None
             }
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            {
+                pipewire_loopback(preset, false)
+            }
             // Builds without a real backend must not stream the two-tone
             // generator to a user either: audio stays disabled.
-            #[cfg(not(all(windows, feature = "windows-capture")))]
+            #[cfg(not(any(
+                all(windows, feature = "windows-capture"),
+                all(target_os = "linux", feature = "wayland")
+            )))]
             {
                 warn!("no audio backend on this platform; audio disabled");
                 None
@@ -1506,6 +1522,25 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
         }
         other => {
             warn!(%other, "unknown audio source; audio disabled");
+            None
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn pipewire_loopback(preset: &AudioPreset, explicit: bool) -> Option<Box<dyn AudioSource>> {
+    match server::audio_pipewire::PipeWireLoopbackSource::new(
+        preset.sample_rate,
+        preset.channels,
+        preset.frame_samples(),
+    ) {
+        Ok(s) => Some(Box::new(s)),
+        Err(e) => {
+            if explicit {
+                error!("PipeWire loopback init failed; audio disabled: {e:#}");
+            } else {
+                warn!("PipeWire loopback unavailable ({e:#}); audio disabled");
+            }
             None
         }
     }
@@ -2311,6 +2346,22 @@ fn setup_mic(args: &Args) -> Option<std::sync::mpsc::SyncSender<Vec<u8>>> {
         #[cfg(not(all(windows, feature = "windows-capture")))]
         {
             warn!("--mic-sink uds needs the udsaudio driver (Windows); audio-in disabled");
+            return None;
+        }
+    } else if args.mic_sink == "pipewire" {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        {
+            match server::mic_pipewire::PipeWireMicSink::new() {
+                Ok(s) => Box::new(s),
+                Err(e) => {
+                    warn!("PipeWire mic sink init failed: {e:#}; audio-in disabled");
+                    return None;
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        {
+            warn!("--mic-sink pipewire needs Linux with the wayland feature; audio-in disabled");
             return None;
         }
     } else if let Some(path) = args.mic_sink.strip_prefix("wav:") {

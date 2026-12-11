@@ -324,7 +324,7 @@ async fn session_falls_back_to_tcp_when_udp_is_silent() -> Result<()> {
                 connected = true;
             }
             ClientEvent::FrameDirty { .. } => dirty += 1,
-            ClientEvent::DisplayInfo { .. } => {}
+            ClientEvent::DisplayInfo { .. } | ClientEvent::Stats(_) => {}
             other => panic!("unexpected event: {other:?}"),
         }
         connected && dirty >= 2
