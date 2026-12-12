@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
-use server::wayland::login::{Desktop, SessionRequest, UserSession, unique_socket_name};
+use server::wayland::login::{
+    Desktop, SessionRequest, UserSession, end_orphaned_sessions, unique_socket_name,
+};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -107,6 +109,13 @@ pub fn run() -> Result<()> {
         .with_max_level(tracing::Level::INFO)
         .init();
     let runner = Arc::new(load_runner(parse_args()?)?);
+    // A previous runner may have exited without ending its sessions (service
+    // restart, crash): their compositors and session processes survive,
+    // adopted by init. Reap them before accepting connections.
+    let orphans = end_orphaned_sessions();
+    if !orphans.is_empty() {
+        info!(sessions = orphans.len(), "reaped sessions of a previous runner");
+    }
     accept_loop(runner)
 }
 

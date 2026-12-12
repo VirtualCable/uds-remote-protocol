@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Andres Schumann, aschumann at virtualcable dot es
+//          Adolfo Gómez, dkmaster at dkmon dot com
 
 //! Real login for a headless Wayland session. PAM authenticates the user and
 //! opens a logind session; then a headless wlroots compositor starts as that
@@ -769,6 +770,42 @@ fn end_marked(marker: &str) {
     }
 }
 
+/// Ends every session a previous runner left behind. A runner that exits
+/// without serving its sessions to the end (a service restart, a crash)
+/// cannot run their cleanup: the compositor and the session's processes are
+/// adopted by init and stay alive, still carrying their session marker. The
+/// next runner reaps them here, before it accepts connections — no live
+/// session can exist yet at that point, so every marked process is an
+/// orphan. Returns the markers of the sessions it ended.
+#[must_use]
+pub fn end_orphaned_sessions() -> Vec<String> {
+    let mut markers: Vec<String> = Vec::new();
+    for entry in process_table() {
+        if entry.state == 'Z' {
+            continue;
+        }
+        if let Some(marker) = session_marker_of(entry.pid)
+            && !markers.contains(&marker)
+        {
+            markers.push(marker);
+        }
+    }
+    for marker in &markers {
+        end_marked(marker);
+    }
+    markers
+}
+
+/// The `UDSRP_SESSION` value in the process's initial environment, when it
+/// has one.
+fn session_marker_of(pid: libc::pid_t) -> Option<String> {
+    let env = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let prefix = format!("{SESSION_MARKER}=");
+    env.split(|byte| *byte == 0)
+        .find_map(|var| var.strip_prefix(prefix.as_bytes()))
+        .map(|value| String::from_utf8_lossy(value).into_owned())
+}
+
 /// A process of the session, held by a pidfd. Signals sent through it reach that
 /// process only, even when its pid is recycled after the process table was read.
 struct Victim {
@@ -1128,8 +1165,9 @@ mod tests {
 
     use super::{
         Account, COMPOSITOR_STOP_TIMEOUT, ProcessEntry, SESSION_MARKER, Victim, check_runtime_dir,
-        end_marked, ensure_account, first_new_socket, is_socket_name, merged_data_dirs,
-        process_table, read_entry, stop_compositor, unique_socket_name, wayland_sockets,
+        end_marked, end_orphaned_sessions, ensure_account, first_new_socket, is_socket_name,
+        merged_data_dirs, process_table, read_entry, stop_compositor, unique_socket_name,
+        wayland_sockets,
     };
 
     #[test]
@@ -1242,6 +1280,25 @@ mod tests {
 
         assert!(parent.try_wait().expect("status").is_some());
         assert!(!is_alive(child_pid));
+        assert!(bystander.try_wait().expect("status").is_none());
+        bystander.kill().expect("cleanup");
+        let _ = bystander.wait();
+    }
+
+    #[test]
+    fn end_orphaned_sessions_sweeps_every_marker_left_behind() {
+        let marker = format!("orphan-test-{}", std::process::id());
+        let mut parent = Command::new("sleep")
+            .arg("30")
+            .env(SESSION_MARKER, &marker)
+            .spawn()
+            .expect("tagged orphan");
+        let mut bystander = Command::new("sleep").arg("30").spawn().expect("bystander");
+
+        let swept = end_orphaned_sessions();
+
+        assert!(swept.contains(&marker));
+        assert!(parent.try_wait().expect("status").is_some());
         assert!(bystander.try_wait().expect("status").is_none());
         bystander.kill().expect("cleanup");
         let _ = bystander.wait();
