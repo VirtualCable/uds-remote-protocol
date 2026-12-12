@@ -1236,18 +1236,27 @@ impl DecodeWorker {
 
     fn apply(&mut self, job: DecodeJob) {
         match job {
-            DecodeJob::Announce { display_id, codec } => match codec::build_decoder(codec) {
-                Ok(dec) => {
-                    self.decoders.insert((display_id, codec), dec);
+            DecodeJob::Announce { display_id, codec } => {
+                // Keep an already-built decoder: the announce races the
+                // first frames of the new codec (control leg vs UDP), and a
+                // rebuild would wipe decoded state — the JpegRects canvas
+                // goes black and only later dirty rects paint over it.
+                if self.decoders.contains_key(&(display_id, codec)) {
+                    return;
                 }
-                Err(e) => {
-                    warn!(codec = codec.wire_id(), "cannot build decoder: {e}");
-                    let _ = emit(
-                        &self.events,
-                        ClientEvent::Error(format!("cannot build video decoder: {e}")),
-                    );
+                match codec::build_decoder(codec) {
+                    Ok(dec) => {
+                        self.decoders.insert((display_id, codec), dec);
+                    }
+                    Err(e) => {
+                        warn!(codec = codec.wire_id(), "cannot build decoder: {e}");
+                        let _ = emit(
+                            &self.events,
+                            ClientEvent::Error(format!("cannot build video decoder: {e}")),
+                        );
+                    }
                 }
-            },
+            }
             DecodeJob::Frame(complete) => self.decode_frame(complete),
         }
     }
