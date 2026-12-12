@@ -297,9 +297,9 @@ impl ApplicationHandler for App {
                 // both are handled locally and never sent to the remote
                 // (neither the press nor the release).
                 let is_f3 =
-                    session_view::physical_code(&event) == Some(winit::keyboard::KeyCode::F3);
+                    session_view::resolve_code(&event) == Some(winit::keyboard::KeyCode::F3);
                 let is_f11 =
-                    session_view::physical_code(&event) == Some(winit::keyboard::KeyCode::F11);
+                    session_view::resolve_code(&event) == Some(winit::keyboard::KeyCode::F11);
                 if is_f11 && event.state == ElementState::Pressed {
                     // Borderless fullscreen on the current monitor; the
                     // Resized events on enter/exit drive the remote resize
@@ -315,7 +315,7 @@ impl ApplicationHandler for App {
                     if let Mode::Session(view, _) = &mut self.mode
                         && !is_f3
                         && !is_f11
-                        && let Some(code) = session_view::physical_code(&event)
+                        && let Some(code) = session_view::resolve_code(&event)
                     {
                         view.handle_key(code, false);
                     }
@@ -330,7 +330,7 @@ impl ApplicationHandler for App {
                     Mode::Session(view, _) => {
                         if is_f3 {
                             view.toggle_stats();
-                        } else if !is_f11 && let Some(code) = session_view::physical_code(&event) {
+                        } else if !is_f11 && let Some(code) = session_view::resolve_code(&event) {
                             view.handle_key(code, true);
                         }
                     }

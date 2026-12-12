@@ -56,6 +56,12 @@ pub struct SessionView {
     swallowed_keys: std::collections::HashSet<KeyCode>,
     /// AltGr↔Ctrl pairing state (Windows' fake LCtrl events are unreliable).
     altgr: crate::gui::altgr::AltGr,
+    /// Non-Windows stacks emulating Windows-style AltGr (Moba/X): timestamp
+    /// of the last LCtrl down, to spot the fake Ctrl that precedes AltGr.
+    last_lctrl_down: Option<std::time::Instant>,
+    /// True when we released a fake LCtrl on AltGr down and must swallow
+    /// its matching key-up (non-Windows clients only).
+    fake_ctrl_suppressed: bool,
     /// Current remote cursor sprite; None until the first shape arrives.
     cursor: Option<CursorSprite>,
     /// Whether the remote cursor is visible (server-driven, §10).
@@ -174,6 +180,8 @@ impl SessionView {
             pressed_keys: std::collections::HashSet::new(),
             swallowed_keys: std::collections::HashSet::new(),
             altgr: crate::gui::altgr::AltGr::default(),
+            last_lctrl_down: None,
+            fake_ctrl_suppressed: false,
             cursor: None,
             cursor_visible: true,
             allow_webcam,
@@ -404,9 +412,47 @@ impl SessionView {
             return;
         }
         match (code, down) {
-            (KeyCode::ControlLeft, true) => self.altgr.ctrl_down(std::time::Instant::now()),
-            (KeyCode::ControlLeft, false) => self.altgr.ctrl_up(),
+            (KeyCode::ControlLeft, true) => {
+                self.altgr.ctrl_down(std::time::Instant::now());
+                if !cfg!(windows) {
+                    self.last_lctrl_down = Some(std::time::Instant::now());
+                }
+            }
+            (KeyCode::ControlLeft, false) => {
+                self.altgr.ctrl_up();
+                if !cfg!(windows) {
+                    self.last_lctrl_down = None;
+                    if self.fake_ctrl_suppressed {
+                        // Key-up of the Moba/X fake Ctrl we already released.
+                        self.fake_ctrl_suppressed = false;
+                        return;
+                    }
+                }
+            }
             (KeyCode::AltRight, down) => {
+                // The AltGr↔LCtrl pairing only exists on Windows, where the OS
+                // emits a fake LCtrl alongside RAlt. On Linux/macOS clients
+                // AltGr arrives as a clean AltRight and injecting LCtrl would
+                // turn every AltGr chord into Ctrl+Alt+key (e.g. AltGr+2 would
+                // never produce @ on an es layout).
+                if !cfg!(windows) {
+                    // Stacks like Moba/X emulate Windows-style AltGr: a real
+                    // LCtrl down lands milliseconds before the AltGr. Release
+                    // that fake Ctrl remotely and swallow its key-up later.
+                    if down
+                        && self
+                            .last_lctrl_down
+                            .is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(100))
+                        && self.pressed_keys.contains(&LCTRL)
+                    {
+                        self.send_key(LCTRL, false);
+                        self.fake_ctrl_suppressed = true;
+                    }
+                    if let Some(key) = keymap::map_key(code) {
+                        self.send_key(key, down);
+                    }
+                    return;
+                }
                 let now = std::time::Instant::now();
                 let action = if down {
                     self.altgr
@@ -837,4 +883,62 @@ pub fn physical_code(event: &winit::event::KeyEvent) -> Option<KeyCode> {
         PhysicalKey::Code(code) => Some(code),
         PhysicalKey::Unidentified(_) => None,
     }
+}
+
+/// Resolves the winit key event to the `KeyCode` we should send.
+///
+/// Physical positions are canonical (the remote applies its own layout),
+/// but only while the local stack reports them truthfully: nested/remote X
+/// servers (MobaXterm's Moba/X, x2go's nxagent, Xvnc, ...) reassign keycodes
+/// at the *keysym* level and the "physical" codes arrive mangled (arrows
+/// show up as Convert/NonConvert/Lang3 on Moba/X, lab-confirmed). Named
+/// keys are layout- and position-independent, so for them the logical key
+/// is the safer source; character keys still go by physical position so
+/// dead keys and layout-dependent symbols keep working.
+#[must_use]
+pub fn resolve_code(event: &winit::event::KeyEvent) -> Option<KeyCode> {
+    use winit::keyboard::{Key, NamedKey};
+    if let Key::Named(named) = &event.logical_key {
+        let code = match named {
+            NamedKey::ArrowUp => KeyCode::ArrowUp,
+            NamedKey::ArrowDown => KeyCode::ArrowDown,
+            NamedKey::ArrowLeft => KeyCode::ArrowLeft,
+            NamedKey::ArrowRight => KeyCode::ArrowRight,
+            NamedKey::Home => KeyCode::Home,
+            NamedKey::End => KeyCode::End,
+            NamedKey::PageUp => KeyCode::PageUp,
+            NamedKey::PageDown => KeyCode::PageDown,
+            NamedKey::Insert => KeyCode::Insert,
+            NamedKey::Delete => KeyCode::Delete,
+            NamedKey::Enter => KeyCode::Enter,
+            NamedKey::Escape => KeyCode::Escape,
+            NamedKey::Tab => KeyCode::Tab,
+            NamedKey::Space => KeyCode::Space,
+            NamedKey::Backspace => KeyCode::Backspace,
+            NamedKey::CapsLock => KeyCode::CapsLock,
+            NamedKey::NumLock => KeyCode::NumLock,
+            NamedKey::ScrollLock => KeyCode::ScrollLock,
+            NamedKey::Pause => KeyCode::Pause,
+            NamedKey::PrintScreen => KeyCode::PrintScreen,
+            NamedKey::ContextMenu => KeyCode::ContextMenu,
+            NamedKey::F1 => KeyCode::F1,
+            NamedKey::F2 => KeyCode::F2,
+            NamedKey::F3 => KeyCode::F3,
+            NamedKey::F4 => KeyCode::F4,
+            NamedKey::F5 => KeyCode::F5,
+            NamedKey::F6 => KeyCode::F6,
+            NamedKey::F7 => KeyCode::F7,
+            NamedKey::F8 => KeyCode::F8,
+            NamedKey::F9 => KeyCode::F9,
+            NamedKey::F10 => KeyCode::F10,
+            NamedKey::F11 => KeyCode::F11,
+            NamedKey::F12 => KeyCode::F12,
+            // AltGr arrives from mangling X stacks (Moba/X, nxagent) as the
+            // ISO_Level3_Shift keysym even when the physical code is junk.
+            NamedKey::AltGraph => KeyCode::AltRight,
+            _ => return physical_code(event),
+        };
+        return Some(code);
+    }
+    physical_code(event)
 }
