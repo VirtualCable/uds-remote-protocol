@@ -35,6 +35,7 @@ use transport::{EncryptedStream, TcpTransport, TransportError};
 
 use crate::broker::{
     ConnectionProvider, PqProvider, SessionCredentials, SessionGrant, SessionStats,
+    StandaloneProvider,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,7 +50,7 @@ const SPOOL_PREFIX: &str = "udsrp-spool-";
 
 /// Settings shared by every connection.
 struct Runner {
-    provider: Arc<PqProvider>,
+    provider: Arc<dyn ConnectionProvider>,
     bind: SocketAddr,
     spool_quota_mb: u32,
     clipboard_max_kb: u32,
@@ -153,20 +154,24 @@ fn load_runner(options: Options) -> Result<Runner> {
     )?;
     let config =
         server_config::load(&path).with_context(|| format!("loading {}", path.display()))?;
-    if config.connection_method != server_config::ConnectionMethod::Pq {
-        bail!(
-            "the linux runner needs connection_method = \"pq\" in {}",
-            path.display()
-        );
-    }
-    let broker = config
-        .broker
-        .context("connection_method = \"pq\" needs a [broker] section")?;
-    let provider = PqProvider::new(&broker.url, broker.verify_ssl)?;
-    info!(config = %path.display(), url = %broker.url, mode = provider.mode(), "linux runner configured");
+    let provider: Arc<dyn ConnectionProvider> = match config.connection_method {
+        server_config::ConnectionMethod::Pq => {
+            let broker = config
+                .broker
+                .context("connection_method = \"pq\" needs a [broker] section")?;
+            Arc::new(PqProvider::new(&broker.url, broker.verify_ssl)?)
+        }
+        server_config::ConnectionMethod::Oneshot => {
+            bail!("connection_method = \"oneshot\" is not supported by the linux runner");
+        }
+        server_config::ConnectionMethod::Standalone => {
+            Arc::new(StandaloneProvider::new(&config)?)
+        }
+    };
+    info!(config = %path.display(), mode = provider.mode(), "linux runner configured");
     let desktop = options.desktop;
     Ok(Runner {
-        provider: Arc::new(provider),
+        provider,
         bind: config.bind,
         spool_quota_mb: config.limits.spool_quota_mb,
         clipboard_max_kb: config.limits.clipboard_max_kb,
@@ -392,7 +397,7 @@ async fn handshake<P, D>(
     deadline: D,
 ) -> Result<(EncryptedStream<TcpTransport>, SessionGrant)>
 where
-    P: ConnectionProvider + 'static,
+    P: ConnectionProvider + ?Sized + 'static,
     D: Future<Output = ()>,
 {
     let peer_ip = peer.ip().to_string();
@@ -430,7 +435,7 @@ where
 /// Asks the broker for the session of `ticket` in a task of its own, and waits for the
 /// key of that session. The task keeps running when this wait is cancelled, so a grant
 /// the broker answers late is not lost: the task stops it, or `settle_abandoned` does.
-async fn start_session<P: ConnectionProvider + 'static>(
+async fn start_session<P: ConnectionProvider + ?Sized + 'static>(
     provider: &Arc<P>,
     slot: &Arc<Mutex<GrantSlot>>,
     ticket: [u8; protocol::TICKET_LENGTH],
@@ -453,7 +458,7 @@ async fn start_session<P: ConnectionProvider + 'static>(
 
 /// The broker call of one handshake. It answers the handshake with the key of the
 /// session, or stops the grant when the handshake has already given up.
-async fn broker_start<P: ConnectionProvider + 'static>(
+async fn broker_start<P: ConnectionProvider + ?Sized + 'static>(
     provider: Arc<P>,
     slot: Arc<Mutex<GrantSlot>>,
     ticket: [u8; protocol::TICKET_LENGTH],
@@ -500,7 +505,7 @@ fn abandon_handshake(slot: &Mutex<GrantSlot>) -> (Option<SessionGrant>, Option<J
 
 /// Waits for the broker call of a given-up handshake to end, then stops the grant the
 /// handshake had kept. Each grant is stopped once: here, or by the task that got it.
-async fn settle_abandoned<P: ConnectionProvider + 'static>(
+async fn settle_abandoned<P: ConnectionProvider + ?Sized + 'static>(
     provider: &Arc<P>,
     grant: Option<SessionGrant>,
     task: Option<JoinHandle<()>>,
