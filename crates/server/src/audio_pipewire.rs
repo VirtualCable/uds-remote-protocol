@@ -58,6 +58,10 @@ pub struct PipeWireLoopbackSource {
     ring: Arc<Mutex<CaptureRing>>,
     capturing: Arc<AtomicBool>,
     prime_samples: usize,
+    samples_per_ms: usize,
+    /// Ring depth measured at the last [`Self::take_frame`], in milliseconds;
+    /// read by `capture_delay_ms` so packets are stamped at capture time.
+    last_depth_ms: u32,
     primed: bool,
     underrun_samples: u64,
     last_underrun_warn: u64,
@@ -116,6 +120,8 @@ impl PipeWireLoopbackSource {
             channels,
             frame_samples,
             ring: Arc::new(Mutex::new(CaptureRing::new(samples_per_ms * RING_MS))),
+            samples_per_ms,
+            last_depth_ms: 0,
             capturing: Arc::new(AtomicBool::new(true)),
             prime_samples: samples_per_ms * PRIME_MS,
             primed: false,
@@ -163,6 +169,7 @@ impl PipeWireLoopbackSource {
             }
             return false;
         }
+        self.last_depth_ms = u32::try_from(ring.len() / self.samples_per_ms).unwrap_or(u32::MAX);
         ring.fill(out);
         self.primed = true;
         true
@@ -192,6 +199,10 @@ impl AudioSource for PipeWireLoopbackSource {
 
     fn frame_samples(&self) -> usize {
         self.frame_samples
+    }
+
+    fn capture_delay_ms(&self) -> u32 {
+        self.last_depth_ms
     }
 
     fn fill_frame(&mut self, out: &mut [i16]) -> Result<()> {

@@ -32,6 +32,16 @@ pub trait AudioSource: Send {
     /// Fills `out` with the next frame. `out` must hold exactly
     /// `frame_samples * channels` samples.
     fn fill_frame(&mut self, out: &mut [i16]) -> anyhow::Result<()>;
+
+    /// Capture backlog held inside the source, in milliseconds (e.g. the
+    /// PipeWire loopback ring). The session subtracts it from the wall-clock
+    /// stamp so each packet's capture timestamp says when its samples were
+    /// captured, not when they were pulled for encoding; a hidden constant
+    /// backlog otherwise shows up as a permanent lip-sync offset. Zero for
+    /// sources that pull the hardware directly.
+    fn capture_delay_ms(&self) -> u32 {
+        0
+    }
 }
 
 /// Default keepalive cadence for silent frames (PoC-level DTX, §9.1): one

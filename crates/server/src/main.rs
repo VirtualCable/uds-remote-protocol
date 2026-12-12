@@ -1381,7 +1381,11 @@ fn spawn_audio(
                     Ok(_) => {
                         let msg = AudioPacket {
                             seq,
-                            capture_ts_ms: millis_since(clock_start),
+                            // Stamp at capture time: the source may hold a
+                            // backlog (PipeWire ring) that a plain wall-clock
+                            // stamp would turn into a fixed lip-sync offset.
+                            capture_ts_ms: millis_since(clock_start)
+                                .saturating_sub(source.capture_delay_ms()),
                             data: packet.clone(),
                         };
                         let send_start = Instant::now();
