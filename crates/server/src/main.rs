@@ -3235,9 +3235,15 @@ async fn serve_stream<T: ReliableTransport + 'static>(
                 }
             }
             msg = in_rx.recv() => {
-                // The IO task ended (transport error or close): the session
-                // cannot continue without its stream leg.
-                let Some(msg) = msg else { bail!("stream IO task ended") };
+                // The IO task ended (close or transport error, already
+                // logged there). There is no client→server close message:
+                // dropping the connection IS the normal way a session ends,
+                // so finish cleanly instead of propagating an error — the
+                // runner records this exit status.
+                let Some(msg) = msg else {
+                    info!("stream leg ended; client is gone");
+                    break Ok(());
+                };
                 last_recv = Instant::now();
                 let ch = msg.ch;
                 let ctrl_buf = msg.payload;
