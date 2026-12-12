@@ -16,6 +16,8 @@
 pub mod audio;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod audio_endpoint;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub mod audio_pipewire;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod audio_uds;
 #[cfg(all(windows, feature = "windows-capture"))]
@@ -37,6 +39,8 @@ pub mod fps;
 pub mod handoff;
 pub mod input;
 pub mod mic;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub mod mic_pipewire;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod mic_uds;
 pub mod pacer;

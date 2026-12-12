@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+//          Andres Schumann, aschumann at virtualcable dot es
 
 //! Audio output device side: the cpal output-stream plumbing (behind the
 //! `audio` feature). The playback buffer itself lives in
@@ -268,6 +269,37 @@ where
     )
 }
 
+/// Output callback size requested on Linux. PipeWire runs its graph in
+/// 2048-frame cycles; cpal's default callback size made the output callbacks
+/// run at half the device rate.
+#[cfg(feature = "audio")]
+const LINUX_CALLBACK_FRAMES: cpal::FrameCount = 2048;
+
+/// The fixed callback size when the device's range admits it; the device
+/// default when the range is known and excludes it.
+#[cfg(feature = "audio")]
+fn linux_buffer_size(supported: &cpal::SupportedBufferSize) -> cpal::BufferSize {
+    match supported {
+        cpal::SupportedBufferSize::Range { min, max }
+            if !(*min..=*max).contains(&LINUX_CALLBACK_FRAMES) =>
+        {
+            cpal::BufferSize::Default
+        }
+        _ => cpal::BufferSize::Fixed(LINUX_CALLBACK_FRAMES),
+    }
+}
+
+/// The stream config the output opens with: on Linux the callback size is
+/// fixed (see [`LINUX_CALLBACK_FRAMES`]).
+#[cfg(feature = "audio")]
+fn output_stream_config(config: &cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+    let mut stream_config = config.config();
+    if cfg!(target_os = "linux") {
+        stream_config.buffer_size = linux_buffer_size(config.buffer_size());
+    }
+    stream_config
+}
+
 #[cfg(feature = "audio")]
 fn build_output_stream(
     device: &cpal::Device,
@@ -275,7 +307,7 @@ fn build_output_stream(
     buffer: SharedBuffer,
 ) -> Result<cpal::Stream, cpal::Error> {
     use cpal::SampleFormat;
-    let stream_config = config.config();
+    let stream_config = output_stream_config(config);
     match config.sample_format() {
         SampleFormat::F32 => build_output_stream_typed::<f32>(device, stream_config, buffer),
         SampleFormat::I16 => build_output_stream_typed::<i16>(device, stream_config, buffer),
@@ -292,6 +324,33 @@ fn build_output_stream(
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(feature = "audio")]
+    mod linux_buffer {
+        use super::super::linux_buffer_size;
+        use cpal::{BufferSize, SupportedBufferSize};
+
+        #[test]
+        fn fixed_callback_size_when_the_range_admits_it() {
+            let range = SupportedBufferSize::Range { min: 64, max: 8192 };
+            assert!(matches!(linux_buffer_size(&range), BufferSize::Fixed(2048)));
+        }
+
+        #[test]
+        fn device_default_when_the_range_excludes_the_callback_size() {
+            let range = SupportedBufferSize::Range { min: 64, max: 1024 };
+            assert!(matches!(linux_buffer_size(&range), BufferSize::Default));
+        }
+
+        #[test]
+        fn fixed_callback_size_when_the_range_is_unknown() {
+            let unknown = SupportedBufferSize::Unknown;
+            assert!(matches!(
+                linux_buffer_size(&unknown),
+                BufferSize::Fixed(2048)
+            ));
+        }
+    }
 
     #[cfg(feature = "audio")]
     mod config_selection {

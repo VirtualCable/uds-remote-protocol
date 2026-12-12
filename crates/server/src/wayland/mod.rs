@@ -19,7 +19,7 @@
 //! through its own ScreenCast and RemoteDesktop services, without the portal
 //! and its consent dialog.
 
-mod capture;
+pub(crate) mod capture;
 mod frame_slot;
 #[cfg(feature = "wayland-headless")]
 pub mod headless;
