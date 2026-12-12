@@ -24,7 +24,7 @@ mod frame_slot;
 #[cfg(feature = "wayland-headless")]
 pub mod headless;
 mod input;
-mod keymap;
+pub mod keymap;
 #[cfg(feature = "wayland-headless")]
 pub mod login;
 pub mod mutter;

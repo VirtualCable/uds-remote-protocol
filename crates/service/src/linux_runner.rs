@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
+use server::wayland::keymap;
 use server::wayland::login::{
     DBUS_SHADOW_DIR, Desktop, SessionRequest, UserSession, end_orphaned_sessions, run_as_user,
     unique_socket_name,
@@ -289,6 +290,58 @@ fn enable_shell_extension(user: &str, bus_address: &str) {
     }
 }
 
+/// Gives a GNOME session the system's keyboard layout when its user has no
+/// input sources of their own. Headless GNOME starts on "us" regardless of
+/// localectl, and the scancodes the client sends are interpreted with the
+/// session layout — which belongs to the golden image (the admin sets it
+/// with `localectl set-x11-keymap`). Sources the user chose always win.
+fn apply_system_keyboard_layout(user: &str, bus_address: &str) {
+    let names = keymap::system_names();
+    let layout = if names.variant.is_empty() {
+        names.layout
+    } else {
+        format!("{}+{}", names.layout, names.variant)
+    };
+    let env = [("DBUS_SESSION_BUS_ADDRESS", bus_address)];
+    let current = run_as_user(
+        user,
+        &env,
+        "gsettings",
+        &["get", "org.gnome.desktop.input-sources", "sources"],
+    );
+    let current = match current {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot read the session input sources");
+            return;
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot read the session input sources");
+            return;
+        }
+    };
+    if current.contains("('") {
+        return;
+    }
+    let value = format!("[('xkb', '{layout}')]");
+    match run_as_user(
+        user,
+        &env,
+        "gsettings",
+        &["set", "org.gnome.desktop.input-sources", "sources", &value],
+    ) {
+        Ok(out) if out.status.success() => {
+            info!(user, layout, "session keyboard layout set from the system configuration");
+        }
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot set the session keyboard layout");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot set the session keyboard layout");
+        }
+    }
+}
+
 /// The quoted entries of a GVariant string array (`['a@b', 'c']`, `@as []`).
 fn parse_enabled_extensions(value: &str) -> Vec<String> {
     let mut entries = Vec::new();
@@ -435,6 +488,7 @@ fn serve_connection(
         && let Some(bus) = &account.bus_address
     {
         enable_shell_extension(&account.user, bus);
+        apply_system_keyboard_layout(&account.user, bus);
     }
 
     runtime.block_on(stream.send(

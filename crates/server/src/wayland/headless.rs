@@ -353,14 +353,19 @@ fn pixel_format(format: wl_shm::Format) -> Result<PixelFormat> {
 }
 
 fn upload_default_keymap(keyboard: &ZwpVirtualKeyboardV1) -> Result<()> {
+    // The keymap follows the system's keyboard configuration (the golden
+    // image's layout), not a hardcoded "us": wlroots compositors key the
+    // injected scancodes with the keymap uploaded here, and GNOME applies
+    // its session layout on top.
+    let names = keymap::system_names();
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     let compiled = xkb::Keymap::new_from_names(
         &context,
-        "",
-        "",
-        "us",
-        "",
-        None,
+        &names.rules,
+        &names.model,
+        &names.layout,
+        &names.variant,
+        (!names.options.is_empty()).then(|| names.options.clone()),
         xkb::KEYMAP_COMPILE_NO_FLAGS,
     )
     .ok_or_else(|| anyhow!("cannot compile the default keymap"))?;

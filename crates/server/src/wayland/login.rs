@@ -1042,8 +1042,7 @@ fn spawn_session_bus(
     let data_dirs = pam_env
         .iter()
         .find(|(key, _)| key == "XDG_DATA_DIRS")
-        .map(|(_, value)| value.clone())
-        .unwrap_or_else(|| DEFAULT_DATA_DIRS.to_string());
+        .map_or_else(|| DEFAULT_DATA_DIRS.to_string(), |(_, value)| value.clone());
     let mut command = Command::new("dbus-daemon");
     command
         .args(["--session", "--nofork", "--nopidfile"])
