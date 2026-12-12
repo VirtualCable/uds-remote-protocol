@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+//          Andres Schumann, aschumann at virtualcable dot es
 
 //! Ladder encoder: drives the [`Ladder`] state machine with real codecs
 //! (feature `codec-ladder`, design doc §8.5).
@@ -63,6 +64,8 @@ pub struct LadderEncoder {
     burst_hot_run: u32,
     /// Recent samples within [`DOWN_MIN_WINDOW`] (down-path spike filter).
     recent_samples: VecDeque<(Instant, f64)>,
+    /// Last time a change covered at least [`BURST_AREA_FRAC`] of the screen.
+    last_big_change: Option<Instant>,
     /// Throttle for the dirty-region diagnostic line (lab diagnostics).
     last_dirty_diag: Option<Instant>,
 }
@@ -201,6 +204,10 @@ const COST_EMA_ALPHA: f64 = 0.2;
 /// keeps the raw sample — going up is urgent.
 const DOWN_MIN_WINDOW: Duration = Duration::from_secs(1);
 
+/// How long a change covering [`BURST_AREA_FRAC`] of the screen holds the
+/// down path in High.
+const BIG_CHANGE_HOLD: Duration = Duration::from_secs(1);
+
 /// Maps the JPEG bit-rate EMA to an area-equivalent percentage for the
 /// ladder: `BW_UP_RATIO` × `vp9_kbps` → `up_threshold_pct`, linear.
 fn bw_pressure_pct(jpeg_bps_ema: Option<f64>, vp9_kbps: u32, up_threshold_pct: f64) -> f64 {
@@ -273,6 +280,7 @@ impl LadderEncoder {
             vp9_bytes_ema: None,
             low_rate_samples: 0,
             burst_hot_run: 0,
+            last_big_change: None,
             recent_samples: VecDeque::new(),
             last_dirty_diag: None,
         })
@@ -317,6 +325,7 @@ impl LadderEncoder {
             vp9_bytes_ema: None,
             low_rate_samples: 0,
             burst_hot_run: 0,
+            last_big_change: None,
             recent_samples: VecDeque::new(),
             last_dirty_diag: None,
         })
@@ -359,6 +368,7 @@ impl LadderEncoder {
             vp9_bytes_ema: None,
             low_rate_samples: 0,
             burst_hot_run: 0,
+            last_big_change: None,
             recent_samples: VecDeque::new(),
             last_dirty_diag: None,
         })
@@ -571,11 +581,29 @@ impl VideoEncoder for LadderEncoder {
         {
             self.recent_samples.pop_front();
         }
+        // A change covering a third of the screen floods JPEG (burst guard
+        // gate), so it holds the down path even when the quiet frames around
+        // it pull the minimum to zero. The sampled area under-reads slow
+        // video; the exact diff does not.
+        let screen_area = u64::from(self.width) * u64::from(self.height);
+        let covers_third = dirty_area_px(&dirty) as f64 >= screen_area as f64 * BURST_AREA_FRAC;
+        if !artificial_full && covers_third {
+            self.last_big_change = Some(now);
+        }
+        let big_change_held = self
+            .last_big_change
+            .is_some_and(|t| now.duration_since(t) <= BIG_CHANGE_HOLD);
         let fed = if self.ladder.level() == Level::High {
-            self.recent_samples
+            let filtered = self
+                .recent_samples
                 .iter()
                 .map(|(_, s)| *s)
-                .fold(sample, f64::min)
+                .fold(sample, f64::min);
+            if big_change_held {
+                filtered.max(self.ladder.policy().up_threshold_pct)
+            } else {
+                filtered
+            }
         } else {
             sample
         };
@@ -887,6 +915,52 @@ mod tests {
                 "warm-up frame {i} must not fire"
             );
         }
+    }
+
+    #[test]
+    fn down_path_holds_vp9_while_a_third_of_the_screen_keeps_changing() {
+        // Video in a window: every other frame changes the whole screen, the
+        // frames in between repeat. Without the hold, each repeat drags the
+        // minimum of the last second to zero and the ladder drops to JPEG.
+        let (w, h) = (128u32, 64u32);
+        let mut enc = LadderEncoder::new(w, h, policy(), 1000, 80).unwrap();
+        let mut frame = solid(w, h, [10, 20, 30, 255]);
+        enc.encode(&vf(w, h, &frame)).unwrap();
+        enc.force_level(Level::High);
+        for i in 0..60u8 {
+            if i % 2 == 0 {
+                frame = solid(w, h, [200, 100 + i, 50, 255]);
+            }
+            enc.encode(&vf(w, h, &frame)).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            enc.ladder.level(),
+            Level::High,
+            "video-like changes dropped to JPEG"
+        );
+    }
+
+    #[test]
+    fn down_path_releases_vp9_once_the_screen_stays_quiet() {
+        // The hold lasts one window after the last big change: a screen that
+        // goes quiet still comes down to JPEG.
+        let (w, h) = (128u32, 64u32);
+        let mut enc = LadderEncoder::new(w, h, policy(), 1000, 80).unwrap();
+        let mut frame = solid(w, h, [10, 20, 30, 255]);
+        enc.encode(&vf(w, h, &frame)).unwrap();
+        enc.force_level(Level::High);
+        for i in 0..10u8 {
+            frame = solid(w, h, [200, 100 + i, 50, 255]);
+            enc.encode(&vf(w, h, &frame)).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(1600);
+        while std::time::Instant::now() < quiet_until {
+            enc.encode(&vf(w, h, &frame)).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(enc.ladder.level(), Level::Low, "quiet screen kept VP9");
     }
 
     #[test]
