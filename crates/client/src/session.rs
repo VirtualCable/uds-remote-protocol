@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+//          Andres Schumann, aschumann at virtualcable dot es
 
 //! Client session: connection, decoding and the event/command pumps (§15.3).
 //!
@@ -443,6 +444,8 @@ impl Session {
                         return Ok(());
                     }
                     Self::flush_out(&mut stream, core).await?;
+                    // Nothing else asks for the keyframe a failed decode needs on this leg.
+                    Self::maybe_request_keyframe(&mut stream, core).await?;
                 }
                 _ = probe_tick.tick() => {
                     // Keepalive + RTT sampling on the fallback leg (§18.39).
@@ -483,6 +486,7 @@ impl Session {
                     }
                 }
                 _ = present_tick.tick() => {
+                    Self::maybe_request_keyframe(&mut stream, core).await?;
                     for ev in core.storage.pump() {
                         if !emit(&core.events, ev) {
                             return Ok(());
@@ -754,8 +758,8 @@ impl Session {
     /// Asks the server for a keyframe when the stream is broken (decode
     /// errors) or a frame was evicted incomplete; the rate limit re-asks
     /// every 500 ms while the stream stays broken. Called after each
-    /// datagram and on the present tick (the stale sweep can evict without
-    /// new traffic).
+    /// datagram or stream packet and on the present tick, in both the UDP and
+    /// TCP fallback loops (the stale sweep can evict without new traffic).
     async fn maybe_request_keyframe(
         stream: &mut EncryptedStream<Box<dyn ReliableTransport>>,
         core: &mut Core,
@@ -935,17 +939,36 @@ fn micros_since(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-/// A decoded frame waiting for the audio clock to catch up (§9.1).
+/// Frame ids are a 24-bit counter on the wire that wraps to zero: `frame_id`
+/// is newer than `last` when it lies in the half-range after `last`.
+fn is_newer_frame(frame_id: u32, last: u32) -> bool {
+    const WIRE_ID_MASK: u32 = 0x00FF_FFFF;
+    let ahead = frame_id.wrapping_sub(last) & WIRE_ID_MASK;
+    ahead != 0 && ahead < 0x0080_0000
+}
+
+/// Hold target for a frame that goes out at once: its own timestamp, or the
+/// audio cursor when the frame is already ahead of it.
+fn due_now(video_ts_ms: u32, audio_now: Option<u32>) -> u32 {
+    audio_now.map_or(video_ts_ms, |now| video_ts_ms.min(now))
+}
+
+/// A decoded frame waiting for the audio clock (§9.1).
 struct HeldFrame {
     display_id: u8,
-    /// Present when `audio_now` reaches this capture timestamp (ms).
+    /// Present once the audio clock reaches this timestamp (ms).
     hold_until: u32,
+    /// Capture timestamp of the frame (ms): what the A/V skew is measured against.
+    video_ts_ms: u32,
+    /// Decode order of the frame (the server's frame id): the order it goes out in.
+    frame_id: u32,
     frame: codec::DecodedFrame,
 }
 
-/// Presentation queue for held frames (§9.1): at most `MAX_HELD_FRAMES`;
-/// on overflow the oldest is dropped — stale video is worse than a skipped
-/// frame.
+/// Frames waiting for the audio clock (§9.1). Each display's frames stay in
+/// decode order, so presenting them front to back never steps back. Due frames
+/// leave first; the capacity limit then applies to what still waits (see
+/// [`PresentQueue::take_overflow`]).
 struct PresentQueue {
     frames: VecDeque<HeldFrame>,
 }
@@ -964,35 +987,54 @@ impl PresentQueue {
         }
     }
 
-    /// Holds a frame until the audio clock reaches `hold_until`. On overflow
-    /// the oldest (most due) frame is EVICTED AND RETURNED so the caller
-    /// presents it immediately: presenting the most-due frame slightly early
-    /// is imperceptible, while dropping it collapses the frame rate (these
-    /// are decoded frames — dropping presentation never breaks the codec's
-    /// predictive chain).
-    fn hold(
-        &mut self,
-        display_id: u8,
-        hold_until: u32,
-        frame: codec::DecodedFrame,
-        stats: &mut SyncStats,
-        live: &crate::stats::SessionStats,
-    ) -> Option<HeldFrame> {
-        stats.record_hold();
-        let evicted = if self.frames.len() >= MAX_HELD_FRAMES {
-            let old = self.frames.pop_front();
-            stats.record_overflow_drop();
-            live.record_overflow_drop();
-            old
+    /// Whether a frame with this id is already waiting for the audio clock.
+    fn holds(&self, display_id: u8, frame_id: u32) -> bool {
+        self.frames
+            .iter()
+            .any(|queued| queued.display_id == display_id && queued.frame_id == frame_id)
+    }
+
+    /// Queues a frame in decode order among the frames of its display.
+    fn push(&mut self, held: HeldFrame) {
+        let at = self
+            .frames
+            .iter()
+            .position(|queued| {
+                queued.display_id == held.display_id
+                    && is_newer_frame(queued.frame_id, held.frame_id)
+            })
+            .unwrap_or(self.frames.len());
+        self.frames.insert(at, held);
+    }
+
+    /// Over capacity, the most due of the oldest frames (the first queued for
+    /// each display) is EVICTED AND RETURNED so the caller presents it now: it
+    /// overtakes nothing of its display, and dropping it would collapse the
+    /// frame rate (these are decoded frames — dropping presentation never
+    /// breaks the codec's predictive chain).
+    fn take_overflow(&mut self) -> Option<HeldFrame> {
+        if self.frames.len() > MAX_HELD_FRAMES {
+            self.take_most_due_oldest()
         } else {
             None
-        };
-        self.frames.push_back(HeldFrame {
-            display_id,
-            hold_until,
-            frame,
-        });
-        evicted
+        }
+    }
+
+    /// The oldest frame of a display is the first one queued for it; of those,
+    /// the most due goes out.
+    fn take_most_due_oldest(&mut self) -> Option<HeldFrame> {
+        let mut seen_displays: Vec<u8> = Vec::new();
+        let mut best: Option<(usize, u32)> = None;
+        for (idx, held) in self.frames.iter().enumerate() {
+            if seen_displays.contains(&held.display_id) {
+                continue;
+            }
+            seen_displays.push(held.display_id);
+            if best.is_none_or(|(_, due)| held.hold_until < due) {
+                best = Some((idx, held.hold_until));
+            }
+        }
+        best.and_then(|(idx, _)| self.frames.remove(idx))
     }
 }
 
@@ -1073,6 +1115,12 @@ struct DecodeWorker {
     /// arrives in sync again and normal gating resumes.
     stale_since: Option<Instant>,
     stale_valve_open: bool,
+    /// Last frame id that went out, per display: nothing with a lower or equal
+    /// id may follow it.
+    last_presented_frame: HashMap<u8, u32>,
+    /// First byte of every frame that went out, in order (tests only).
+    #[cfg(test)]
+    presented: Vec<u8>,
     stats: Arc<crate::stats::SessionStats>,
 }
 
@@ -1111,6 +1159,9 @@ impl DecodeWorker {
             avsync_log: Instant::now(),
             stale_since: None,
             stale_valve_open: false,
+            last_presented_frame: HashMap::new(),
+            #[cfg(test)]
+            presented: Vec::new(),
             stats,
         };
         std::thread::Builder::new()
@@ -1271,7 +1322,12 @@ impl DecodeWorker {
                 // Every display is presented into its own framebuffer
                 // (§8.3, §15.3); the A/V sync decision (§9.1) decides:
                 // present, hold for the audio clock, or drop.
-                self.present_or_hold(complete.display_id, frame, complete.capture_ts_ms);
+                self.present_or_hold(
+                    complete.display_id,
+                    complete.frame_id,
+                    frame,
+                    complete.capture_ts_ms,
+                );
             }
             Ok(None) => {
                 // Decoder buffering (hardware/OS decoder latency): the
@@ -1294,12 +1350,10 @@ impl DecodeWorker {
     }
 
     /// Writes one decoded frame into the shared framebuffer and notifies
-    /// the consumer (§15.3). Returns `false` when the consumer is gone.
-    fn present(&mut self, display_id: u8, frame: &codec::DecodedFrame) -> bool {
-        self.stats.record_present();
-        let Some(display) = self.displays.get_or_insert(display_id) else {
-            return true; // registry poisoned: keep the session, lose the frame
-        };
+    /// the consumer (§15.3). `None` when the frame could not be written (the
+    /// registry is poisoned); otherwise whether the consumer is still there.
+    fn present(&mut self, display_id: u8, frame: &codec::DecodedFrame) -> Option<bool> {
+        let display = self.displays.get_or_insert(display_id)?;
         let rect = {
             let mut guard = display
                 .write()
@@ -1307,45 +1361,123 @@ impl DecodeWorker {
             guard.write_frame(frame);
             guard.full_rect()
         };
-        emit(
+        #[cfg(test)]
+        self.presented.push(frame.data[0]);
+        self.stats.record_present();
+        Some(emit(
             &self.events,
             ClientEvent::FrameDirty {
                 display_id,
                 rects: vec![rect],
             },
-        )
+        ))
+    }
+
+    /// Presents one frame unless a frame at least as new already went out for
+    /// its display. Order follows decode order (the server's frame id), not the
+    /// capture timestamp: a refresh can re-send older content with a newer
+    /// timestamp, and the capture behind it must still show. The guard and the
+    /// stats move only once the frame has been written.
+    fn present_in_order(
+        &mut self,
+        display_id: u8,
+        frame_id: u32,
+        frame: &codec::DecodedFrame,
+        skew_ms: Option<i64>,
+    ) -> bool {
+        if !self.is_newer_than_presented(display_id, frame_id) {
+            self.avsync_stats.record_stale_drop();
+            self.stats.record_stale_drop();
+            return true;
+        }
+        let Some(alive) = self.present(display_id, frame) else {
+            return true; // registry poisoned: keep the session, lose the frame
+        };
+        self.last_presented_frame.insert(display_id, frame_id);
+        if let Some(skew) = skew_ms {
+            self.avsync_stats.record_present(skew);
+        }
+        alive
+    }
+
+    fn is_newer_than_presented(&self, display_id: u8, frame_id: u32) -> bool {
+        self.last_presented_frame
+            .get(&display_id)
+            .is_none_or(|&last| is_newer_frame(frame_id, last))
+    }
+
+    /// Queues a frame for the audio clock (§9.1). Due frames leave the queue
+    /// first, so the capacity limit only evicts among frames that still wait.
+    /// A frame counts as held when it waits and stays queued.
+    fn enqueue(&mut self, held: HeldFrame, audio_now: Option<u32>) {
+        let waits = audio_now.is_some_and(|now| held.hold_until > now);
+        let (display_id, frame_id) = (held.display_id, held.frame_id);
+        self.present_queue.push(held);
+        let _ = self.release_due(audio_now);
+        let evicted = self.present_queue.take_overflow();
+        if waits && self.present_queue.holds(display_id, frame_id) {
+            self.avsync_stats.record_hold();
+            self.stats.record_hold();
+        }
+        if let Some(evicted) = evicted {
+            // Over capacity: the most due of the oldest frames goes out now
+            // rather than being dropped.
+            let skew = audio_now.map(|now| i64::from(evicted.video_ts_ms) - i64::from(now));
+            let _ =
+                self.present_in_order(evicted.display_id, evicted.frame_id, &evicted.frame, skew);
+        }
     }
 
     /// Applies the A/V sync decision (§9.1) to one freshly decoded frame.
-    fn present_or_hold(&mut self, display_id: u8, frame: codec::DecodedFrame, video_ts_ms: u32) {
+    fn present_or_hold(
+        &mut self,
+        display_id: u8,
+        frame_id: u32,
+        frame: codec::DecodedFrame,
+        video_ts_ms: u32,
+    ) {
         self.last_video_ts = Some(video_ts_ms);
         let audio_now = self.effective_audio_now();
+        // A dead frame, or one already waiting, changes nothing: no valve, no queue.
+        if !self.is_newer_than_presented(display_id, frame_id)
+            || self.present_queue.holds(display_id, frame_id)
+        {
+            self.avsync_stats.record_stale_drop();
+            self.stats.record_stale_drop();
+            // Due frames still go out on time, even when this arrival is discarded.
+            let _ = self.release_due(audio_now);
+            return;
+        }
         match avsync::decide(video_ts_ms, audio_now.unwrap_or(0), audio_now.is_some()) {
             avsync::PresentDecision::PresentNow => {
                 self.stale_since = None;
                 self.stale_valve_open = false;
-                if let Some(now) = audio_now {
-                    self.avsync_stats
-                        .record_present(i64::from(video_ts_ms) - i64::from(now));
-                }
-                // A gone consumer is noticed by the pump on the next tick.
-                let _ = self.present(display_id, &frame);
+                // Due at once: it goes out in decode order with whatever else is due.
+                let hold_until = due_now(video_ts_ms, audio_now);
+                self.enqueue(
+                    HeldFrame {
+                        display_id,
+                        hold_until,
+                        video_ts_ms,
+                        frame_id,
+                        frame,
+                    },
+                    audio_now,
+                );
             }
-            avsync::PresentDecision::HoldUntil(ts) => {
+            avsync::PresentDecision::HoldUntil(hold_until) => {
                 self.stale_since = None;
                 self.stale_valve_open = false;
-                self.stats.record_hold();
-                if let Some(evicted) = self.present_queue.hold(
-                    display_id,
-                    ts,
-                    frame,
-                    &mut self.avsync_stats,
-                    &self.stats,
-                ) {
-                    // Queue full: the evicted frame is the most due — present
-                    // it now rather than dropping it (see PresentQueue::hold).
-                    let _ = self.present(evicted.display_id, &evicted.frame);
-                }
+                self.enqueue(
+                    HeldFrame {
+                        display_id,
+                        hold_until,
+                        video_ts_ms,
+                        frame_id,
+                        frame,
+                    },
+                    audio_now,
+                );
             }
             avsync::PresentDecision::Drop => {
                 // Stale valve (§18.75.16): an unbroken stale run longer than
@@ -1358,22 +1490,65 @@ impl DecodeWorker {
                         self.stale_valve_open = true;
                         warn!("A/V sync broken (all frames stale >1s); presenting ungated");
                     }
-                    if let Some(an) = audio_now {
-                        self.avsync_stats
-                            .record_present(i64::from(video_ts_ms) - i64::from(an));
-                    }
-                    let _ = self.present(display_id, &frame);
+                    // Through the queue, so it keeps its place among the due frames.
+                    let hold_until = due_now(video_ts_ms, audio_now);
+                    self.enqueue(
+                        HeldFrame {
+                            display_id,
+                            hold_until,
+                            video_ts_ms,
+                            frame_id,
+                            frame,
+                        },
+                        audio_now,
+                    );
                 } else {
                     self.avsync_stats.record_stale_drop();
                     self.stats.record_stale_drop();
                 }
             }
         }
+        let _ = self.release_due(audio_now);
     }
 
-    /// Presentation-queue pump (§9.1): presents due held frames (an absent
-    /// audio clock flushes everything so video never stalls) and logs the
-    /// sync stats periodically. Returns `false` when the consumer is gone.
+    /// Presents every held frame that is due and drops the ones a newer frame
+    /// has overtaken, including those overtaken within this same pass. Frames
+    /// still waiting stay queued, so a waiting frame never blocks a due one.
+    /// An absent audio clock flushes everything so video never stalls. Returns
+    /// `false` when the consumer is gone.
+    fn release_due(&mut self, audio_now: Option<u32>) -> bool {
+        let waiting = std::mem::take(&mut self.present_queue.frames);
+        let mut still_waiting = VecDeque::new();
+        for held in waiting {
+            if !self.is_newer_than_presented(held.display_id, held.frame_id) {
+                self.avsync_stats.record_stale_drop();
+                self.stats.record_stale_drop();
+                continue;
+            }
+            let due = audio_now.is_none_or(|now| held.hold_until <= now);
+            if !due {
+                still_waiting.push_back(held);
+                continue;
+            }
+            let skew = audio_now.map(|now| i64::from(held.video_ts_ms) - i64::from(now));
+            if !self.present_in_order(held.display_id, held.frame_id, &held.frame, skew) {
+                return false;
+            }
+        }
+        for held in still_waiting {
+            if self.is_newer_than_presented(held.display_id, held.frame_id) {
+                self.present_queue.frames.push_back(held);
+            } else {
+                self.avsync_stats.record_stale_drop();
+                self.stats.record_stale_drop();
+            }
+        }
+        true
+    }
+
+    /// Periodic pump from the run loop (§9.1): releases what is due on a fresh
+    /// audio sample and logs the sync stats periodically. Returns `false` when
+    /// the consumer is gone.
     fn avsync_pump(&mut self) -> bool {
         let audio_now = self.effective_audio_now();
         self.stats.set_avsync(
@@ -1382,26 +1557,8 @@ impl DecodeWorker {
             i32::try_from(self.avsync_stats.skew_avg_ms()).unwrap_or(i32::MAX),
             i32::try_from(self.avsync_stats.skew_max_abs_ms()).unwrap_or(i32::MAX),
         );
-        while let Some(front) = self.present_queue.frames.front() {
-            let due = match audio_now {
-                Some(now) => front.hold_until <= now,
-                None => true,
-            };
-            if !due {
-                break;
-            }
-            let held = self
-                .present_queue
-                .frames
-                .pop_front()
-                .expect("front checked");
-            if let Some(now) = audio_now {
-                self.avsync_stats
-                    .record_present(i64::from(held.hold_until) - i64::from(now));
-            }
-            if !self.present(held.display_id, &held.frame) {
-                return false;
-            }
+        if self.events.is_disconnected() || !self.release_due(audio_now) {
+            return false;
         }
         if self.avsync_log.elapsed() >= SYNC_LOG_INTERVAL {
             info!(
@@ -1946,5 +2103,516 @@ fn dump_h264_payload(payload: &[u8]) {
         && let Ok(mut g) = f.lock()
     {
         let _ = g.write_all(payload);
+    }
+}
+
+#[cfg(test)]
+mod presentation_order_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+
+    /// Worker with the audio cursor at `audio_ms`. The receiver is returned so
+    /// the event channel stays open while frames go out.
+    fn worker_with_audio_at(audio_ms: i64) -> (DecodeWorker, flume::Receiver<ClientEvent>) {
+        let (_tx, rx) = flume::bounded(DECODE_QUEUE_CAPACITY);
+        let (_ctl_tx, ctl_rx) = flume::unbounded();
+        let (events, events_rx) = flume::unbounded();
+        let worker = DecodeWorker {
+            rx,
+            ctl_rx,
+            events,
+            displays: Displays::default(),
+            decoders: HashMap::new(),
+            decoder_failures: HashMap::new(),
+            recovery_awaiting: Arc::new(AtomicBool::new(false)),
+            chain_dropped: Arc::new(AtomicU64::new(0)),
+            audio_clock: Arc::new(AtomicI64::new(audio_ms)),
+            audio_now_last: None,
+            audio_now_changed_at: Instant::now(),
+            dead_clock: false,
+            last_video_ts: None,
+            present_queue: PresentQueue::new(),
+            avsync_stats: SyncStats::default(),
+            avsync_log: Instant::now(),
+            stale_since: None,
+            stale_valve_open: false,
+            last_presented_frame: HashMap::new(),
+            presented: Vec::new(),
+            stats: Arc::new(crate::stats::SessionStats::default()),
+        };
+        (worker, events_rx)
+    }
+
+    /// One-pixel frame whose first byte is the low byte of its frame id, so the
+    /// presented history names every frame that went out.
+    fn frame(frame_id: u32) -> codec::DecodedFrame {
+        codec::DecodedFrame {
+            width: 1,
+            height: 1,
+            stride: 4,
+            data: vec![
+                u8::try_from(frame_id & 0xFF).expect("masked to a byte"),
+                0,
+                0,
+                255,
+            ],
+        }
+    }
+
+    #[test]
+    fn due_frame_still_queued_goes_out_before_a_newer_one() {
+        let (mut w, _events) = worker_with_audio_at(1_120);
+        w.present_or_hold(0, 1, frame(1), 1_220);
+        w.audio_clock.store(1_225, Ordering::Relaxed);
+        w.present_or_hold(0, 2, frame(2), 1_253);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![1, 2]);
+    }
+
+    #[test]
+    fn queued_frame_goes_out_before_a_newer_one_when_the_audio_clock_dies() {
+        let (mut w, _events) = worker_with_audio_at(1_120);
+        w.present_or_hold(0, 1, frame(1), 1_220);
+        w.audio_now_changed_at = Instant::now()
+            .checked_sub(DEAD_CLOCK_AFTER + Duration::from_secs(1))
+            .expect("test clock");
+        w.present_or_hold(0, 2, frame(2), 1_253);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![1, 2]);
+    }
+
+    #[test]
+    fn refresh_with_a_newer_timestamp_does_not_hide_the_capture_behind_it() {
+        // A resize re-sends the last frame with a fresh timestamp (1200) while
+        // the new capture (1100) is already decoded: the capture must show.
+        let (mut w, _events) = worker_with_audio_at(1_100);
+        w.present_or_hold(0, 5, frame(5), 1_200);
+        w.present_or_hold(0, 6, frame(6), 1_100);
+        w.audio_clock.store(1_200, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        // A late copy of an older frame must not come back either.
+        w.present_or_hold(0, 4, frame(4), 1_090);
+        assert_eq!(w.presented, vec![6]);
+    }
+
+    #[test]
+    fn a_due_frame_is_not_held_back_by_an_earlier_waiting_one() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 11, frame(11), 1_200);
+        w.present_or_hold(0, 10, frame(10), 1_100);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![10]);
+        w.audio_clock.store(1_200, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![10, 11]);
+    }
+
+    #[test]
+    fn a_newcomer_older_than_a_due_frame_goes_out_first() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 11, frame(11), 1_100);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        w.present_or_hold(0, 10, frame(10), 1_090);
+        assert_eq!(w.presented, vec![10, 11]);
+    }
+
+    #[test]
+    fn a_frame_due_at_once_does_not_evict_a_waiting_one() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        for frame_id in 10..=17u32 {
+            w.present_or_hold(0, frame_id, frame(frame_id), 1_100 + frame_id - 10);
+        }
+        w.present_or_hold(0, 18, frame(18), 1_000);
+        assert_eq!(w.presented, vec![18]);
+        assert_eq!(w.avsync_stats.dropped_overflow, 0);
+        assert_eq!(w.avsync_stats.dropped_stale, 8);
+    }
+
+    #[test]
+    fn a_frame_of_one_display_does_not_wait_for_another() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 11, frame(11), 1_200);
+        w.present_or_hold(1, 3, frame(3), 1_100);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![3]);
+    }
+
+    #[test]
+    fn a_dead_held_frame_does_not_delay_a_fresh_one() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 5, frame(5), 1_100);
+        w.present_or_hold(0, 6, frame(6), 1_000);
+        w.present_or_hold(0, 7, frame(7), 1_000);
+        assert_eq!(w.presented, vec![6, 7]);
+    }
+
+    #[test]
+    fn frame_ids_wrap_on_the_24_bit_wire_counter() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        for frame_id in [0xFF_FFFE, 0xFF_FFFF, 0, 1, 0xFF_FFFF] {
+            w.present_or_hold(0, frame_id, frame(frame_id), 1_000);
+        }
+        assert_eq!(w.presented, vec![0xFE, 0xFF, 0x00, 0x01]);
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+    }
+
+    #[test]
+    fn frame_ids_wrap_inside_the_queue() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 0, frame(0), 1_100);
+        w.present_or_hold(0, 0xFF_FFFF, frame(0xFF_FFFF), 1_050);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![0xFF, 0x00]);
+    }
+
+    #[test]
+    fn a_duplicate_frame_is_not_presented_twice() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 5, frame(5), 1_000);
+        w.present_or_hold(0, 5, frame(5), 1_000);
+        assert_eq!(w.presented, vec![5]);
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+    }
+
+    #[test]
+    fn a_duplicate_of_a_queued_frame_changes_nothing() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        for frame_id in 1..=8u32 {
+            w.present_or_hold(0, frame_id, frame(frame_id), 1_100 + frame_id);
+        }
+        w.present_or_hold(0, 8, frame(8), 1_108);
+        assert_eq!(w.present_queue.frames.len(), 8);
+        assert_eq!(w.avsync_stats.held, 8);
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+        assert!(w.presented.is_empty());
+        w.audio_clock.store(1_200, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, (1..=8).collect::<Vec<u8>>());
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+    }
+
+    #[test]
+    fn a_duplicate_due_at_once_is_not_presented_early_and_keeps_the_valve() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 8, frame(8), 1_108);
+        w.stale_since = Some(Instant::now());
+        w.stale_valve_open = true;
+        w.audio_clock.store(1_080, Ordering::Relaxed);
+        w.present_or_hold(0, 8, frame(8), 1_108);
+        assert!(w.presented.is_empty());
+        assert!(w.stale_valve_open);
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+        w.audio_clock.store(1_108, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![8]);
+    }
+
+    #[test]
+    fn a_dead_frame_neither_closes_the_stale_valve_nor_gets_queued() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 6, frame(6), 1_000);
+        w.stale_since = Some(Instant::now());
+        w.stale_valve_open = true;
+        w.present_or_hold(0, 5, frame(5), 1_300);
+        assert!(w.stale_valve_open);
+        assert!(w.present_queue.frames.is_empty());
+        w.present_or_hold(0, 5, frame(5), 1_000);
+        assert!(w.stale_valve_open);
+        assert_eq!(w.avsync_stats.held, 0);
+        assert_eq!(w.presented, vec![6]);
+    }
+
+    #[test]
+    fn an_open_stale_valve_presents_a_frame_and_still_drops_older_ones() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.stale_since = Some(Instant::now());
+        w.stale_valve_open = true;
+        w.present_or_hold(0, 10, frame(10), 400);
+        w.present_or_hold(0, 9, frame(9), 1_000);
+        assert_eq!(w.presented, vec![10]);
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+        assert_eq!(w.last_presented_frame.get(&0), Some(&10));
+    }
+
+    #[test]
+    fn a_valve_frame_keeps_its_order_with_due_frames() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 11, frame(11), 1_100);
+        w.stale_since = Some(Instant::now());
+        w.stale_valve_open = true;
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        w.present_or_hold(0, 10, frame(10), 400);
+        assert_eq!(w.presented, vec![10, 11]);
+        assert_eq!(w.avsync_stats.dropped_stale, 0);
+    }
+
+    #[test]
+    fn a_gone_consumer_stops_the_pump_and_the_written_frame_still_counts() {
+        let (mut w, events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 1, frame(1), 1_000);
+        drop(events);
+        w.present_or_hold(0, 2, frame(2), 1_000);
+        assert_eq!(w.presented, vec![1, 2]);
+        assert_eq!(w.last_presented_frame.get(&0), Some(&2));
+        assert_eq!(w.avsync_stats.presented, 2);
+        assert!(!w.avsync_pump());
+    }
+
+    #[test]
+    fn each_display_keeps_its_own_order() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 5, frame(5), 1_000);
+        w.present_or_hold(1, 3, frame(3), 1_000);
+        assert_eq!(w.presented, vec![5, 3]);
+    }
+
+    #[test]
+    fn overflow_presents_the_oldest_frame_of_a_display_and_drops_nothing() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 19, frame(19), 1_200);
+        for frame_id in 11..=18u32 {
+            w.present_or_hold(0, frame_id, frame(frame_id), 1_000 + 10 * (frame_id - 7));
+        }
+        w.audio_clock.store(1_200, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, (11..=19).collect::<Vec<u8>>());
+        assert_eq!(w.avsync_stats.dropped_overflow, 0);
+        assert_eq!(w.avsync_stats.dropped_stale, 0);
+    }
+
+    #[test]
+    fn overflow_evicts_the_most_due_of_the_oldest_frames() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        for frame_id in 1..=5u32 {
+            w.present_or_hold(0, frame_id, frame(frame_id), 1_149 + frame_id);
+        }
+        w.present_or_hold(1, 9, frame(9), 1_100);
+        w.present_or_hold(1, 10, frame(10), 1_101);
+        w.present_or_hold(1, 11, frame(11), 1_102);
+        w.present_or_hold(0, 7, frame(7), 1_160);
+        w.audio_clock.store(1_200, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![9, 1, 2, 3, 4, 5, 10, 11, 7]);
+    }
+
+    #[test]
+    fn overflow_evicts_the_oldest_frame_of_a_display_not_the_most_due_one() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 1, frame(1), 1_150);
+        w.present_or_hold(0, 2, frame(2), 1_100);
+        w.present_or_hold(1, 9, frame(9), 1_160);
+        for frame_id in 10..=14u32 {
+            w.present_or_hold(1, frame_id, frame(frame_id), 1_150 + frame_id);
+        }
+        w.present_or_hold(0, 3, frame(3), 1_170);
+        w.audio_clock.store(1_200, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![1, 2, 9, 10, 11, 12, 13, 14, 3]);
+    }
+
+    #[test]
+    fn an_older_frame_arriving_into_a_full_queue_is_not_lost() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        for frame_id in 12..=19u32 {
+            w.present_or_hold(0, frame_id, frame(frame_id), 1_050 + 10 * (frame_id - 12));
+        }
+        w.present_or_hold(0, 11, frame(11), 1_040);
+        w.audio_clock.store(1_200, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, (11..=19).collect::<Vec<u8>>());
+        assert_eq!(w.avsync_stats.dropped_overflow, 0);
+        assert_eq!(w.avsync_stats.dropped_stale, 0);
+        assert_eq!(w.avsync_stats.held, 8);
+    }
+
+    #[test]
+    fn a_waiting_frame_overtaken_in_a_pass_is_dropped_in_that_same_pass() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 10, frame(10), 1_200);
+        w.present_or_hold(0, 11, frame(11), 1_100);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![11]);
+        assert!(w.present_queue.frames.is_empty());
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+    }
+
+    #[test]
+    fn counters_follow_what_leaves_and_what_is_dropped() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 1, frame(1), 1_000);
+        w.present_or_hold(0, 2, frame(2), 1_100);
+        w.present_or_hold(0, 2, frame(2), 1_100);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![1, 2]);
+        assert_eq!(w.avsync_stats.presented, 2);
+        assert_eq!(w.avsync_stats.held, 1);
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+        assert_eq!(w.avsync_stats.skew_avg_ms(), 0);
+        let snapshot = w.stats.snapshot();
+        assert_eq!(snapshot.presented, 2);
+        assert_eq!(snapshot.held, 1);
+        assert_eq!(snapshot.dropped_stale, 1);
+    }
+
+    #[test]
+    fn a_live_frame_closes_the_stale_valve() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.stale_since = Some(Instant::now());
+        w.stale_valve_open = true;
+        w.present_or_hold(0, 1, frame(1), 1_000);
+        assert!(!w.stale_valve_open);
+        assert!(w.stale_since.is_none());
+        assert_eq!(w.presented, vec![1]);
+    }
+
+    #[test]
+    fn a_due_newcomer_does_not_pull_a_waiting_frame_forward() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 3, frame(3), 1_150);
+        w.present_or_hold(0, 4, frame(4), 1_151);
+        for frame_id in 20..=25u32 {
+            w.present_or_hold(1, frame_id, frame(frame_id), 1_100 + frame_id - 20);
+        }
+        w.present_or_hold(0, 5, frame(5), 1_000);
+        assert_eq!(w.presented, vec![5]);
+        w.audio_clock.store(1_105, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![5, 20, 21, 22, 23, 24, 25]);
+    }
+
+    #[test]
+    fn a_dead_frame_still_releases_what_is_due() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 11, frame(11), 1_000);
+        w.present_or_hold(0, 12, frame(12), 1_100);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        w.present_or_hold(0, 10, frame(10), 1_090);
+        assert_eq!(w.presented, vec![11, 12]);
+    }
+
+    #[test]
+    fn a_stale_run_opens_the_valve_after_its_limit() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 10, frame(10), 400);
+        assert!(!w.stale_valve_open);
+        assert!(w.stale_since.is_some());
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+        w.stale_since = Instant::now().checked_sub(STALE_VALVE_AFTER + Duration::from_secs(1));
+        w.present_or_hold(0, 11, frame(11), 380);
+        assert!(w.stale_valve_open);
+        assert_eq!(w.presented, vec![11]);
+        w.present_or_hold(0, 12, frame(12), 1_000);
+        assert!(!w.stale_valve_open);
+        assert!(w.stale_since.is_none());
+        assert_eq!(w.presented, vec![11, 12]);
+    }
+
+    #[test]
+    fn a_live_hold_closes_the_stale_valve() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.stale_since = Some(Instant::now());
+        w.stale_valve_open = true;
+        w.present_or_hold(0, 1, frame(1), 1_200);
+        assert!(!w.stale_valve_open);
+        assert!(w.stale_since.is_none());
+    }
+
+    #[test]
+    fn a_newcomer_overtaken_in_its_own_pass_is_not_counted_as_held() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 12, frame(12), 1_100);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        w.present_or_hold(0, 10, frame(10), 1_200);
+        assert_eq!(w.presented, vec![12]);
+        assert_eq!(w.avsync_stats.held, 1);
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+    }
+
+    #[test]
+    fn a_newcomer_fits_once_a_due_frame_has_left_a_full_queue() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        for frame_id in 1..=8u32 {
+            w.present_or_hold(0, frame_id, frame(frame_id), 1_100 + frame_id);
+        }
+        w.audio_clock.store(1_101, Ordering::Relaxed);
+        w.present_or_hold(0, 9, frame(9), 1_200);
+        assert_eq!(w.presented, vec![1]);
+        assert_eq!(w.present_queue.frames.len(), 8);
+        assert_eq!(w.avsync_stats.held, 9);
+        assert_eq!(w.avsync_stats.dropped_overflow, 0);
+    }
+
+    /// Pixels that differ from `frame`: a copy written by mistake would show.
+    fn different_pixels() -> codec::DecodedFrame {
+        codec::DecodedFrame {
+            width: 1,
+            height: 1,
+            stride: 4,
+            data: vec![0xEE, 0, 0, 255],
+        }
+    }
+
+    #[test]
+    fn a_stale_drop_with_the_valve_closed_still_releases_what_is_due() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 11, frame(11), 1_100);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        w.present_or_hold(0, 12, frame(12), 300);
+        assert_eq!(w.presented, vec![11]);
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+    }
+
+    #[test]
+    fn a_duplicate_releases_the_original_when_it_comes_due_in_that_call() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 8, frame(8), 1_108);
+        w.stale_since = Some(Instant::now());
+        w.stale_valve_open = true;
+        w.audio_clock.store(1_108, Ordering::Relaxed);
+        w.present_or_hold(0, 8, different_pixels(), 1_108);
+        assert_eq!(w.presented, vec![8]);
+        assert!(w.stale_valve_open);
+        assert!(w.stale_since.is_some());
+        assert_eq!(w.avsync_stats.dropped_stale, 1);
+    }
+
+    #[test]
+    fn the_same_frame_id_on_two_displays_is_not_a_duplicate() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 5, frame(5), 1_100);
+        w.present_or_hold(1, 5, frame(5), 1_100);
+        assert_eq!(w.avsync_stats.held, 2);
+        assert_eq!(w.avsync_stats.dropped_stale, 0);
+        w.audio_clock.store(1_100, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![5, 5]);
+    }
+
+    #[test]
+    fn skew_is_measured_against_the_capture_time() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        w.present_or_hold(0, 1, frame(1), 1_020);
+        w.present_or_hold(0, 2, frame(2), 3_000);
+        w.audio_clock.store(1_200, Ordering::Relaxed);
+        let _ = w.avsync_pump();
+        assert_eq!(w.presented, vec![1, 2]);
+        assert_eq!(w.avsync_stats.skew_avg_ms(), i64::midpoint(20, 1_800));
+    }
+
+    #[test]
+    fn an_evicted_newcomer_is_presented_without_counting_as_held() {
+        let (mut w, _events) = worker_with_audio_at(1_000);
+        for frame_id in 1..=8u32 {
+            w.present_or_hold(0, frame_id, frame(frame_id), 1_099 + frame_id);
+        }
+        w.present_or_hold(0, 0, frame(0), 3_000);
+        assert_eq!(w.presented, vec![0]);
+        assert_eq!(w.avsync_stats.held, 8);
+        assert_eq!(w.avsync_stats.skew_avg_ms(), 2_000);
     }
 }

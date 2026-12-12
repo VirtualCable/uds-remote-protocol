@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+//          Andres Schumann, aschumann at virtualcable dot es
 
 //! Headless end-to-end test of the client session API (§15.3): an
 //! in-process mini server (real handshake, UDP leg, encrypted channels)
@@ -329,6 +330,83 @@ async fn session_falls_back_to_tcp_when_udp_is_silent() -> Result<()> {
         }
         connected && dirty >= 2
     });
+    drop(commands);
+    drop(displays);
+    collect!(&events_rx, |event| matches!(
+        event,
+        ClientEvent::Disconnected
+    ));
+    session_task.await.expect("session task")?;
+    server.abort();
+    Ok(())
+}
+
+/// Display frames the decoder rejects (a Raw payload shorter than its header).
+/// The client must ask for a keyframe on the stream, with no datagram loss at all.
+async fn serve_undecodable_vp9_on_tcp(
+    listener: DirectListener,
+    asked: flume::Sender<()>,
+) -> Result<()> {
+    let (raw, _peer) = listener.accept().await?;
+    let mut stream = EncryptedStream::server_handshake(raw, &KEY, None).await?;
+    // Offered (the client probes it) but intentionally never answered.
+    let (_pending, _token) = udp_offer(&mut stream, "127.0.0.1:0", &TICKET, &KEY).await?;
+    let info = ControlMessage::DisplayInfo {
+        display_id: 0,
+        width: WIDTH,
+        height: HEIGHT,
+        codec: codec::VideoCodecType::Raw.wire_id(),
+    };
+    stream.send(channel::CONTROL, &info.encode()?).await?;
+    // Too short to hold a Raw header: the decoder rejects it.
+    let mut tagged = codec::VideoCodecType::Raw.wire_id().to_be_bytes().to_vec();
+    tagged.extend_from_slice(&[0x01, 0x02]);
+    for frag in Fragmenter::split(0, 0, 1_000, &tagged) {
+        stream.send(channel::DISPLAY, &frag).await?;
+    }
+    // Hold the session open until the client hangs up, noting keyframe requests.
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        let Ok((ch, n)) = stream.recv_into(&mut buf).await else {
+            return Ok(());
+        };
+        if ch == channel::CONTROL
+            && let Ok(ControlMessage::RequestKeyframe { display_id: 0 }) =
+                ControlMessage::decode(&buf[..n])
+        {
+            let _ = asked.try_send(());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_fallback_asks_for_a_keyframe_when_a_delta_cannot_decode() -> Result<()> {
+    let listener = DirectListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (asked_tx, asked_rx) = flume::bounded(1);
+    let server = tokio::spawn(serve_undecodable_vp9_on_tcp(listener, asked_tx));
+
+    let (events_tx, events_rx) = flume::bounded(client::EVENT_CHANNEL_CAPACITY);
+    let config = ClientConfig {
+        addr,
+        ticket: TICKET,
+        key: KEY,
+        audio: false,
+        audio_dump: None,
+        mic: MicMode::Off,
+        privacy_screen: false,
+        integrations: client::integrations::Integrations::default(),
+        pref_resolution: (0, 0),
+        credentials: None,
+    };
+    let (session, commands, displays) = Session::new(config, events_tx);
+    let session_task = tokio::spawn(session.run());
+
+    tokio::time::timeout(Duration::from_secs(10), asked_rx.recv_async())
+        .await
+        .expect("keyframe requested on the stream")
+        .expect("server alive");
+
     drop(commands);
     drop(displays);
     collect!(&events_rx, |event| matches!(
