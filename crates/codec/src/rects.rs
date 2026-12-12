@@ -139,6 +139,37 @@ pub fn changed_area_fraction(
     Some(changed as f64 / sampled as f64)
 }
 
+/// True when `rect` holds at least one pixel whose per-channel delta vs
+/// `prev` passes [`CHANGE_DELTA_THRESHOLD`]. The exact byte diff behind
+/// [`dirty_rects`] also flags capture-path wobble (mutter can re-deliver
+/// the whole screen after idle with every pixel moved by a couple of
+/// levels), so rect consumers that act on "real" change — the ladder, the
+/// video encoder — filter with this first. Sampled at every 2nd pixel per
+/// axis: noise-floor rects fail fast, and real content changes are dense
+/// enough that quarter coverage cannot miss them.
+#[must_use]
+pub fn rect_has_meaningful_change(prev: &[u8], cur: &[u8], stride: usize, rect: Rect) -> bool {
+    let top = rect.top.max(0) as usize;
+    let bottom = rect.bottom.max(0) as usize;
+    let left = rect.left.max(0) as usize;
+    let right = rect.right.max(0) as usize;
+    for y in (top..bottom).step_by(2) {
+        let row = y * stride;
+        for x in (left..right).step_by(2) {
+            let off = row + x * 4;
+            let (before, after) = (&prev[off..off + 3], &cur[off..off + 3]);
+            if before
+                .iter()
+                .zip(after)
+                .any(|(a, b)| a.abs_diff(*b) > CHANGE_DELTA_THRESHOLD)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Maximum rects per frame before collapsing to the bounding box (the
 /// per-rect container overhead dominates beyond this).
 pub const MAX_RECTS: usize = 64;
@@ -365,5 +396,23 @@ mod tests {
             .flat_map(|y| (0..20).map(move |x| r(x * 1000, y * 1000, x * 1000 + 10, y * 1000 + 10)))
             .collect();
         assert_eq!(merge(rects).len(), 1);
+    }
+
+    #[test]
+    fn meaningful_change_ignores_noise_floor() {
+        // 16x16 BGRA frame pair: every pixel wobbles by 2 (capture noise).
+        let (w, h) = (16usize, 16usize);
+        let prev: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
+        let mut cur = prev.clone();
+        for px in cur.chunks_exact_mut(4) {
+            px[0] = px[0].saturating_add(2);
+        }
+        let full = r(0, 0, 16, 16);
+        assert!(!rect_has_meaningful_change(&prev, &cur, w * 4, full));
+        // A single pixel past the threshold anywhere in the rect is change.
+        cur[(2 * w + 4) * 4] = cur[(2 * w + 4) * 4].saturating_add(32);
+        assert!(rect_has_meaningful_change(&prev, &cur, w * 4, full));
+        // ...but a rect that does not cover it stays clean.
+        assert!(!rect_has_meaningful_change(&prev, &cur, w * 4, r(8, 8, 16, 16)));
     }
 }

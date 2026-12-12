@@ -495,13 +495,23 @@ impl VideoEncoder for LadderEncoder {
                 bottom: self.height as i32,
             }]
         } else {
-            rects::dirty_rects(
+            let mut dirty = rects::dirty_rects(
                 self.prev.as_deref(),
                 frame.data,
                 self.width,
                 self.height,
                 frame.stride,
-            )
+            );
+            // Noise floor: the exact diff also flags capture-path wobble
+            // (mutter re-delivers the whole screen after idle with every
+            // pixel moved by a couple of levels). Rects without a single
+            // meaningful delta carry no real change — dropping them keeps
+            // the controllers calm and, in High, lets the whole frame go
+            // unencoded instead of spending a full VP9 frame on noise.
+            if let Some(prev) = self.prev.as_deref() {
+                dirty.retain(|r| rects::rect_has_meaningful_change(prev, frame.data, frame.stride, *r));
+            }
+            dirty
         };
         // Changed-area metric (§18.75.18): sampled and delta-thresholded,
         // NOT the exact encoding diff above — byte-exact diffing reports
@@ -633,8 +643,18 @@ impl VideoEncoder for LadderEncoder {
 
         let packet = match self.ladder.level() {
             Level::Low => self.jpeg.encode_with_dirty(frame, &dirty)?,
-            // VP9 always gets the whole frame, even when nothing changed:
-            // its rate control and reference chain must stay alive.
+            // VP9 gets the whole frame whenever anything real changed; on a
+            // noise-only (or untouched) frame there is nothing worth a
+            // bitstream, so the frame goes out empty. The reference chain
+            // simply idles — the next real frame diffs against the last fed
+            // one, which is exactly the content the peer still shows.
+            Level::High if dirty.is_empty() && !artificial_full => {
+                self.prev = Some(frame.data.to_vec());
+                return Ok(EncodedPacket {
+                    data: Vec::new(),
+                    keyframe: false,
+                });
+            }
             Level::High => self.vp9.encode(frame)?,
         };
         match self.ladder.level() {
