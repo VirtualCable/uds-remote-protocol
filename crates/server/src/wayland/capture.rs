@@ -323,6 +323,13 @@ fn on_buffer(stream: &pw::stream::Stream, data: &mut StreamData) {
     };
     let (offset, stride) = {
         let chunk = plane.chunk();
+        // Mutter queues cursor-only frames with an empty CORRUPTED chunk whose
+        // pixels are the stale content of the recycled buffer; publishing them
+        // shows old frames (the whole screen steps back in time). Skip them,
+        // like OBS does, and keep the last good frame on screen.
+        if chunk.size() == 0 || chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) {
+            return;
+        }
         (chunk.offset(), chunk.stride())
     };
     let Some(bytes) = plane.data() else {
