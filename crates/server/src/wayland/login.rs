@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// PAM service whose stack already has password auth and pam_systemd.
 const PAM_SERVICE: &str = "login";
@@ -317,11 +317,21 @@ impl UserSession {
                     .map(|(_, value)| value.as_str()),
             )
         });
+        // GTK applications (gnome-terminal-server included) refuse to run
+        // under a non-UTF-8 locale, and PAM rarely sets one in headless
+        // sessions: default to C.UTF-8 unless the account already names a
+        // locale. Published to the bus as well (see publish_activation_env).
+        let locale = pam_env
+            .iter()
+            .find(|(key, _)| key == "LANG" || key == "LC_ALL")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| "C.UTF-8".to_string());
         let mut command = Command::new(request.compositor);
         command
             .args(request.compositor_args)
             .env_clear()
-            .envs(pam_env);
+            .envs(pam_env)
+            .env("LANG", &locale);
         // Set before compositor_env, so an explicit XDG_DATA_DIRS there still wins.
         if let Some(dirs) = &data_dirs {
             command.env("XDG_DATA_DIRS", dirs);
@@ -366,6 +376,16 @@ impl UserSession {
             }
         };
         debug!(user = request.user, socket = %socket.display(), "headless session ready");
+        if let Some(address) = &bus_address {
+            publish_activation_env(
+                &account,
+                &socket,
+                &runtime_dir,
+                request.compositor_env,
+                &locale,
+                address,
+            );
+        }
         Ok(Self {
             compositor,
             socket,
@@ -969,6 +989,62 @@ fn spawn_session_bus(
         return Err(e);
     }
     Ok((bus, address))
+}
+
+/// Publishes the session's display environment on the private bus so
+/// D-Bus-activated applications (gnome-terminal-server and friends) can
+/// find the compositor. They inherit the bus's activation environment, not
+/// the compositor's, so without this `WAYLAND_DISPLAY` never reaches them
+/// and they exit before mapping any window. Best-effort: a session without
+/// activatable apps must not fail over a missing helper.
+fn publish_activation_env(
+    account: &Account,
+    socket: &Path,
+    runtime_dir: &Path,
+    compositor_env: &[(&str, &str)],
+    locale: &str,
+    bus_address: &str,
+) {
+    let Some(socket_name) = socket.file_name().and_then(|name| name.to_str()) else {
+        warn!("cannot name the Wayland socket; activation environment not published");
+        return;
+    };
+    let mut assignments: Vec<String> = vec![
+        format!("WAYLAND_DISPLAY={socket_name}"),
+        format!("XDG_RUNTIME_DIR={}", runtime_dir.display()),
+        format!("LANG={locale}"),
+    ];
+    assignments.extend(compositor_env.iter().map(|(key, value)| format!("{key}={value}")));
+    let mut command = Command::new("dbus-update-activation-environment");
+    command
+        .args(&assignments)
+        .env_clear()
+        .env("PATH", SESSION_PATH)
+        .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let identity = match account.identity() {
+        Ok(identity) => identity,
+        Err(e) => {
+            warn!("cannot resolve the session identity: {e:#}");
+            return;
+        }
+    };
+    // SAFETY: the closure runs in the forked child before exec and only calls
+    // libc identity functions with values prepared before the fork.
+    unsafe {
+        command.pre_exec(move || identity.become_user());
+    }
+    match command.spawn().map(|mut child| child.wait()) {
+        Ok(Ok(status)) if status.success() => {
+            debug!(assignments = ?assignments, "activation environment published");
+        }
+        Ok(Ok(status)) => warn!("dbus-update-activation-environment exited with {status}"),
+        Ok(Err(e)) => warn!("cannot wait for dbus-update-activation-environment: {e}"),
+        Err(e) => warn!("cannot run dbus-update-activation-environment: {e}"),
+    }
 }
 
 /// Waits until `path` is a socket. Fails early if `owner` exits first.

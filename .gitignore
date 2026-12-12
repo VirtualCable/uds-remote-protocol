@@ -1,5 +1,6 @@
 target
 target-windows
+target-linux
 # Los documentos de planificación viven solo en local (fuera de git)
 /doc/plan
 # Notas de Gemini (local)

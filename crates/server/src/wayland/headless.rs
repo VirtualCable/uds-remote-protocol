@@ -1,7 +1,8 @@
 // BSD 3-Clause License
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
-// Authors: Andres Schumann, aschumann at virtualcable dot es
+// Authors: Adolfo Gómez, dkmaster at dkmon dot com
+//          Andres Schumann, aschumann at virtualcable dot es
 
 //! Client of a headless wlroots compositor. Frames come from
 //! `zwlr_screencopy` and input goes through `zwlr_virtual_pointer` and

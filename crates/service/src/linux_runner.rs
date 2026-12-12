@@ -3,6 +3,7 @@
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
 // Authors: Andres Schumann, aschumann at virtualcable dot es
+// Authors: Janier Rodríguez, jrodriguez at virtualcable dot es
 
 //! Linux runner (lab prototype): the Linux counterpart of the Windows service.
 //!
@@ -19,7 +20,7 @@ use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,16 +35,22 @@ use transport::{EncryptedStream, TcpTransport, TransportError};
 
 use crate::broker::{
     ConnectionProvider, PqProvider, SessionCredentials, SessionGrant, SessionStats,
+    StandaloneProvider,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Descriptor the session agent reads its connected socket from.
 const SOCKET_FD: libc::c_int = 3;
+/// Storage spool of a session, under the runtime directory of its account and
+/// named after its compositor socket: sessions of one account share the
+/// runtime directory, so a shared name would let one session's end wipe the
+/// spool of another.
+const SPOOL_PREFIX: &str = "udsrp-spool-";
 
 /// Settings shared by every connection.
 struct Runner {
-    provider: Arc<PqProvider>,
+    provider: Arc<dyn ConnectionProvider>,
     bind: SocketAddr,
     spool_quota_mb: u32,
     clipboard_max_kb: u32,
@@ -63,6 +70,28 @@ struct Account {
     gid: u32,
     /// Private session bus of the desktop, when it has one.
     bus_address: Option<String>,
+}
+
+impl Account {
+    fn spool_dir(&self) -> PathBuf {
+        let mut name = OsString::from(SPOOL_PREFIX);
+        name.push(&self.display);
+        self.runtime_dir.join(name)
+    }
+}
+
+/// Removes the storage spool when the session ends, on every path out of it.
+struct SessionSpool(PathBuf);
+
+impl Drop for SessionSpool {
+    fn drop(&mut self) {
+        match std::fs::remove_dir_all(&self.0) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                warn!(spool = %self.0.display(), "could not remove the session spool: {err}");
+            }
+            _ => {}
+        }
+    }
 }
 
 struct Options {
@@ -125,20 +154,24 @@ fn load_runner(options: Options) -> Result<Runner> {
     )?;
     let config =
         server_config::load(&path).with_context(|| format!("loading {}", path.display()))?;
-    if config.connection_method != server_config::ConnectionMethod::Pq {
-        bail!(
-            "the linux runner needs connection_method = \"pq\" in {}",
-            path.display()
-        );
-    }
-    let broker = config
-        .broker
-        .context("connection_method = \"pq\" needs a [broker] section")?;
-    let provider = PqProvider::new(&broker.url, broker.verify_ssl)?;
-    info!(config = %path.display(), url = %broker.url, mode = provider.mode(), "linux runner configured");
+    let provider: Arc<dyn ConnectionProvider> = match config.connection_method {
+        server_config::ConnectionMethod::Pq => {
+            let broker = config
+                .broker
+                .context("connection_method = \"pq\" needs a [broker] section")?;
+            Arc::new(PqProvider::new(&broker.url, broker.verify_ssl)?)
+        }
+        server_config::ConnectionMethod::Oneshot => {
+            bail!("connection_method = \"oneshot\" is not supported by the linux runner");
+        }
+        server_config::ConnectionMethod::Standalone => {
+            Arc::new(StandaloneProvider::new(&config)?)
+        }
+    };
+    info!(config = %path.display(), mode = provider.mode(), "linux runner configured");
     let desktop = options.desktop;
     Ok(Runner {
-        provider: Arc::new(provider),
+        provider,
         bind: config.bind,
         spool_quota_mb: config.limits.spool_quota_mb,
         clipboard_max_kb: config.limits.clipboard_max_kb,
@@ -302,6 +335,7 @@ fn serve_connection(
         }),
     };
 
+    let _spool = SessionSpool(account.spool_dir());
     let mut child = spawn_agent(&runner, &account, &agent, socket.as_raw_fd())?;
     drop(socket);
     let status = wait_for_agent(&mut child, || session.compositor_exited())
@@ -363,7 +397,7 @@ async fn handshake<P, D>(
     deadline: D,
 ) -> Result<(EncryptedStream<TcpTransport>, SessionGrant)>
 where
-    P: ConnectionProvider + 'static,
+    P: ConnectionProvider + ?Sized + 'static,
     D: Future<Output = ()>,
 {
     let peer_ip = peer.ip().to_string();
@@ -401,7 +435,7 @@ where
 /// Asks the broker for the session of `ticket` in a task of its own, and waits for the
 /// key of that session. The task keeps running when this wait is cancelled, so a grant
 /// the broker answers late is not lost: the task stops it, or `settle_abandoned` does.
-async fn start_session<P: ConnectionProvider + 'static>(
+async fn start_session<P: ConnectionProvider + ?Sized + 'static>(
     provider: &Arc<P>,
     slot: &Arc<Mutex<GrantSlot>>,
     ticket: [u8; protocol::TICKET_LENGTH],
@@ -424,7 +458,7 @@ async fn start_session<P: ConnectionProvider + 'static>(
 
 /// The broker call of one handshake. It answers the handshake with the key of the
 /// session, or stops the grant when the handshake has already given up.
-async fn broker_start<P: ConnectionProvider + 'static>(
+async fn broker_start<P: ConnectionProvider + ?Sized + 'static>(
     provider: Arc<P>,
     slot: Arc<Mutex<GrantSlot>>,
     ticket: [u8; protocol::TICKET_LENGTH],
@@ -471,7 +505,7 @@ fn abandon_handshake(slot: &Mutex<GrantSlot>) -> (Option<SessionGrant>, Option<J
 
 /// Waits for the broker call of a given-up handshake to end, then stops the grant the
 /// handshake had kept. Each grant is stopped once: here, or by the task that got it.
-async fn settle_abandoned<P: ConnectionProvider + 'static>(
+async fn settle_abandoned<P: ConnectionProvider + ?Sized + 'static>(
     provider: &Arc<P>,
     grant: Option<SessionGrant>,
     task: Option<JoinHandle<()>>,
@@ -514,26 +548,8 @@ fn spawn_agent(
     agent: &AgentConfig,
     socket_fd: libc::c_int,
 ) -> Result<Child> {
-    let mut command = Command::new(&runner.server);
-    command
-        .args([
-            "--agent-config-stdin",
-            "--source",
-            runner.desktop.agent_source(),
-        ])
-        .env_clear()
-        .env("XDG_RUNTIME_DIR", &account.runtime_dir)
-        .env("WAYLAND_DISPLAY", &account.display)
-        .env("HOME", &account.runtime_dir)
-        .env("USER", &account.user)
-        .env("LOGNAME", &account.user)
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("RUST_LOG", "info")
-        .current_dir(&account.runtime_dir)
-        .stdin(Stdio::piped());
-    if let Some(address) = &account.bus_address {
-        command.env("DBUS_SESSION_BUS_ADDRESS", address);
-    }
+    let mut command = agent_command(&runner.server, runner.desktop.agent_source(), account);
+    command.stdin(Stdio::piped());
     let (uid, gid) = (account.uid, account.gid);
     // SAFETY: the closure runs in the forked child before exec and only makes
     // async-signal-safe system calls.
@@ -547,6 +563,27 @@ fn spawn_agent(
         AGENT_CONFIG_DEADLINE,
     )?;
     Ok(child)
+}
+
+fn agent_command(server: &Path, source: &str, account: &Account) -> Command {
+    let mut command = Command::new(server);
+    command
+        .args(["--agent-config-stdin", "--source", source])
+        .arg("--spool")
+        .arg(account.spool_dir())
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", &account.runtime_dir)
+        .env("WAYLAND_DISPLAY", &account.display)
+        .env("HOME", &account.runtime_dir)
+        .env("USER", &account.user)
+        .env("LOGNAME", &account.user)
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("RUST_LOG", "info")
+        .current_dir(&account.runtime_dir);
+    if let Some(address) = &account.bus_address {
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
+    }
+    command
 }
 
 /// Time the agent may take to read its configuration from the pipe.
@@ -1126,4 +1163,87 @@ fn enter_session(fd: libc::c_int, uid: libc::uid_t, gid: libc::gid_t) -> io::Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod spool_tests {
+    use super::*;
+
+    fn account_in(runtime_dir: &Path) -> Account {
+        session_in(runtime_dir, "wayland-1")
+    }
+
+    fn session_in(runtime_dir: &Path, display: &str) -> Account {
+        Account {
+            user: "u".into(),
+            runtime_dir: runtime_dir.to_path_buf(),
+            display: display.into(),
+            uid: 1000,
+            gid: 1000,
+            bus_address: None,
+        }
+    }
+
+    #[test]
+    fn the_agent_gets_a_spool_inside_the_runtime_dir_of_its_account() {
+        let account = account_in(Path::new("/run/user/1000"));
+        let command = agent_command(Path::new("/usr/bin/server"), "mutter", &account);
+        let args: Vec<_> = command.get_args().collect();
+        let at = args
+            .iter()
+            .position(|arg| *arg == "--spool")
+            .expect("--spool");
+        assert_eq!(
+            args[at + 1],
+            Path::new("/run/user/1000/udsrp-spool-wayland-1")
+        );
+    }
+
+    #[test]
+    fn the_end_of_one_session_keeps_the_spool_of_another_of_the_same_account() {
+        let runtime = tempfile::tempdir().expect("runtime dir");
+        let ending = session_in(runtime.path(), "wayland-uds-1").spool_dir();
+        let staying = session_in(runtime.path(), "wayland-uds-2").spool_dir();
+        std::fs::create_dir_all(&ending).expect("ending spool");
+        std::fs::create_dir_all(&staying).expect("staying spool");
+        std::fs::write(staying.join("upload.bin"), b"data").expect("file");
+
+        drop(SessionSpool(ending.clone()));
+
+        assert!(!ending.exists());
+        assert!(staying.join("upload.bin").exists());
+    }
+
+    #[test]
+    fn the_spool_and_its_files_go_away_with_the_session() {
+        let runtime = tempfile::tempdir().expect("runtime dir");
+        let spool = account_in(runtime.path()).spool_dir();
+        std::fs::create_dir_all(spool.join("nested")).expect("spool");
+        std::fs::write(spool.join("nested/upload.bin"), b"data").expect("file");
+
+        drop(SessionSpool(spool.clone()));
+
+        assert!(!spool.exists());
+        assert!(runtime.path().exists());
+    }
+
+    #[test]
+    fn a_spool_replaced_by_a_link_only_loses_the_link() {
+        let runtime = tempfile::tempdir().expect("runtime dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("keep"), b"data").expect("file");
+        let spool = account_in(runtime.path()).spool_dir();
+        std::os::unix::fs::symlink(outside.path(), &spool).expect("link");
+
+        drop(SessionSpool(spool.clone()));
+
+        assert!(std::fs::symlink_metadata(&spool).is_err());
+        assert!(outside.path().join("keep").exists());
+    }
+
+    #[test]
+    fn a_session_that_never_created_its_spool_ends_quietly() {
+        let runtime = tempfile::tempdir().expect("runtime dir");
+        drop(SessionSpool(account_in(runtime.path()).spool_dir()));
+    }
 }

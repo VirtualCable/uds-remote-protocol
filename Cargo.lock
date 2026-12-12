@@ -4058,6 +4058,7 @@ dependencies = [
  "server",
  "server-config",
  "sha2",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

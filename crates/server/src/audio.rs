@@ -8,7 +8,9 @@
 //! [`AudioSource`] is the seam between the encoder loop and the capture
 //! backends: [`SyntheticSource`] (two-tone generator, every platform) and
 //! `audio_wasapi::WasapiLoopbackSource` (real desktop loopback, Windows with
-//! the `windows-capture` feature). The format adaptation they share (f32→i16
+//! the `windows-capture` feature) and `audio_pipewire::PipeWireLoopbackSource`
+//! (sink monitor, Linux with the `wayland` feature). The format adaptation
+//! they share (f32→i16
 //! conversion, remix, resampling, capture ring) lives in `codec::audio_dsp`.
 //!
 //! [`SilenceGate`] implements the PoC-level DTX policy (§9.1): frames that
@@ -30,6 +32,22 @@ pub trait AudioSource: Send {
     /// Fills `out` with the next frame. `out` must hold exactly
     /// `frame_samples * channels` samples.
     fn fill_frame(&mut self, out: &mut [i16]) -> anyhow::Result<()>;
+
+    /// Capture backlog held inside the source, in milliseconds (e.g. the
+    /// PipeWire loopback ring). The session subtracts it from the wall-clock
+    /// stamp so each packet's capture timestamp says when its samples were
+    /// captured, not when they were pulled for encoding; a hidden constant
+    /// backlog otherwise shows up as a permanent lip-sync offset. Zero for
+    /// sources that pull the hardware directly.
+    fn capture_delay_ms(&self) -> u32 {
+        0
+    }
+
+    /// Raw bytes delivered by the capture backend so far (lab diagnostic
+    /// for clock-drift measurement; zero when the source does not count).
+    fn captured_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Default keepalive cadence for silent frames (PoC-level DTX, §9.1): one
