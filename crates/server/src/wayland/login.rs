@@ -317,11 +317,21 @@ impl UserSession {
                     .map(|(_, value)| value.as_str()),
             )
         });
+        // GTK applications (gnome-terminal-server included) refuse to run
+        // under a non-UTF-8 locale, and PAM rarely sets one in headless
+        // sessions: default to C.UTF-8 unless the account already names a
+        // locale. Published to the bus as well (see publish_activation_env).
+        let locale = pam_env
+            .iter()
+            .find(|(key, _)| key == "LANG" || key == "LC_ALL")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| "C.UTF-8".to_string());
         let mut command = Command::new(request.compositor);
         command
             .args(request.compositor_args)
             .env_clear()
-            .envs(pam_env);
+            .envs(pam_env)
+            .env("LANG", &locale);
         // Set before compositor_env, so an explicit XDG_DATA_DIRS there still wins.
         if let Some(dirs) = &data_dirs {
             command.env("XDG_DATA_DIRS", dirs);
@@ -372,6 +382,7 @@ impl UserSession {
                 &socket,
                 &runtime_dir,
                 request.compositor_env,
+                &locale,
                 address,
             );
         }
@@ -991,6 +1002,7 @@ fn publish_activation_env(
     socket: &Path,
     runtime_dir: &Path,
     compositor_env: &[(&str, &str)],
+    locale: &str,
     bus_address: &str,
 ) {
     let Some(socket_name) = socket.file_name().and_then(|name| name.to_str()) else {
@@ -1000,6 +1012,7 @@ fn publish_activation_env(
     let mut assignments: Vec<String> = vec![
         format!("WAYLAND_DISPLAY={socket_name}"),
         format!("XDG_RUNTIME_DIR={}", runtime_dir.display()),
+        format!("LANG={locale}"),
     ];
     assignments.extend(compositor_env.iter().map(|(key, value)| format!("{key}={value}")));
     let mut command = Command::new("dbus-update-activation-environment");
