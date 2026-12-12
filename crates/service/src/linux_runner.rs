@@ -15,6 +15,7 @@
 //! Connections are served one at a time, in the order they are accepted.
 
 use std::ffi::OsString;
+use std::fs;
 use std::future::Future;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
@@ -28,7 +29,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
 use server::wayland::login::{
-    Desktop, SessionRequest, UserSession, end_orphaned_sessions, unique_socket_name,
+    DBUS_SHADOW_DIR, Desktop, SessionRequest, UserSession, end_orphaned_sessions, run_as_user,
+    unique_socket_name,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -49,6 +51,44 @@ const SOCKET_FD: libc::c_int = 3;
 /// runtime directory, so a shared name would let one session's end wipe the
 /// spool of another.
 const SPOOL_PREFIX: &str = "udsrp-spool-";
+
+/// Shell extension that hides and neutralizes the panel's screen-sharing
+/// indicator: GNOME shows it for every shared session and its button kills
+/// the sharing — the remote desktop included. Deployed system-wide by the
+/// runner and enabled per session. `shell-version` names the GNOME releases
+/// the extension is declared for; newer shells need it extended.
+const SHELL_EXTENSION_UUID: &str = "urp-disable-screensharing@virtualcable.net";
+const SHELL_EXTENSION_METADATA: &str = r#"{
+  "uuid": "urp-disable-screensharing@virtualcable.net",
+  "name": "UDS-RP: disable screen-sharing indicator",
+  "description": "Hides and neutralizes GNOME Shell's screen-sharing stop indicator so the local user cannot kill the remote session.",
+  "shell-version": ["47", "48"],
+  "version": 1
+}
+"#;
+const SHELL_EXTENSION_JS: &str = "import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {ScreenSharingIndicator} from 'resource:///org/gnome/shell/ui/status/remoteAccess.js';
+
+export default class UrpDisableScreenSharing {
+    enable() {
+        this._origSync = ScreenSharingIndicator.prototype._sync;
+        this._origStop = ScreenSharingIndicator.prototype._stopSharing;
+        ScreenSharingIndicator.prototype._sync = function () { this.hide(); };
+        ScreenSharingIndicator.prototype._stopSharing = function () {};
+        Main.panel.statusArea['screenSharing']?.hide();
+    }
+
+    disable() {
+        ScreenSharingIndicator.prototype._sync = this._origSync;
+        ScreenSharingIndicator.prototype._stopSharing = this._origStop;
+    }
+}
+";
+/// D-Bus service file deployed under [`DBUS_SHADOW_DIR`]: on the session's
+/// private bus, `org.freedesktop.secrets` resolves to /bin/false. A headless
+/// session has no keyring to unlock, and gnome-terminal waited ~25 s on the
+/// activation before starting.
+const SECRETS_SHADOW_SERVICE: &str = "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/bin/false\n";
 
 /// Settings shared by every connection.
 struct Runner {
@@ -116,6 +156,9 @@ pub fn run() -> Result<()> {
     if !orphans.is_empty() {
         info!(sessions = orphans.len(), "reaped sessions of a previous runner");
     }
+    if runner.desktop == Desktop::Gnome {
+        ensure_gnome_integration();
+    }
     accept_loop(runner)
 }
 
@@ -155,6 +198,108 @@ fn parse_desktop(value: &str) -> Result<Desktop> {
         "gnome" => Ok(Desktop::Gnome),
         other => bail!("unknown desktop {other}; use sway or gnome"),
     }
+}
+
+/// Deploys the system-wide GNOME integration files: the shell extension that
+/// neutralizes the screen-sharing indicator, and the D-Bus service shadow
+/// that keeps `org.freedesktop.secrets` unactivatable on the sessions'
+/// private bus. Best-effort: the runner must not fail over them, a session
+/// without them only shows the indicator again or starts terminals slowly.
+fn ensure_gnome_integration() {
+    let extension_dir = Path::new("/usr/share/gnome-shell/extensions").join(SHELL_EXTENSION_UUID);
+    write_if_stale(
+        &extension_dir.join("metadata.json"),
+        SHELL_EXTENSION_METADATA,
+    );
+    write_if_stale(&extension_dir.join("extension.js"), SHELL_EXTENSION_JS);
+    write_if_stale(
+        &Path::new(DBUS_SHADOW_DIR).join("dbus-1/services/org.freedesktop.secrets.service"),
+        SECRETS_SHADOW_SERVICE,
+    );
+}
+
+/// Writes `content` to `path` unless the file already holds exactly that.
+fn write_if_stale(path: &Path, content: &str) {
+    if fs::read_to_string(path).is_ok_and(|current| current == content) {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        warn!(path = %path.display(), "integration file has no parent directory");
+        return;
+    };
+    let written = fs::create_dir_all(parent).and_then(|()| fs::write(path, content));
+    match written {
+        Ok(()) => info!(path = %path.display(), "deployed GNOME integration file"),
+        Err(err) => warn!(path = %path.display(), "cannot deploy GNOME integration file: {err}"),
+    }
+}
+
+/// Enables the screen-sharing-neutralizing extension in one session: the
+/// user's enabled list is read, ours is appended when missing, and written
+/// back through gsettings as the session user on the session's private bus —
+/// the same path a desktop would use, so dconf persists it. GNOME Shell
+/// watches the key and loads the extension live, even mid-startup.
+fn enable_shell_extension(user: &str, bus_address: &str) {
+    let env = [("DBUS_SESSION_BUS_ADDRESS", bus_address)];
+    let current = run_as_user(
+        user,
+        &env,
+        "gsettings",
+        &["get", "org.gnome.shell", "enabled-extensions"],
+    );
+    let current = match current {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot read the enabled shell extensions");
+            return;
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot read the enabled shell extensions");
+            return;
+        }
+    };
+    let mut extensions = parse_enabled_extensions(&current);
+    if extensions.iter().any(|uuid| uuid == SHELL_EXTENSION_UUID) {
+        return;
+    }
+    extensions.push(SHELL_EXTENSION_UUID.to_string());
+    let value = format!(
+        "[{}]",
+        extensions
+            .iter()
+            .map(|uuid| format!("'{uuid}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    match run_as_user(
+        user,
+        &env,
+        "gsettings",
+        &["set", "org.gnome.shell", "enabled-extensions", &value],
+    ) {
+        Ok(out) if out.status.success() => {
+            info!(user, "screen-sharing indicator neutralized for the session");
+        }
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot enable the shell extension");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot enable the shell extension");
+        }
+    }
+}
+
+/// The quoted entries of a GVariant string array (`['a@b', 'c']`, `@as []`).
+fn parse_enabled_extensions(value: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('\'') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('\'') else { break };
+        entries.push(rest[..end].to_string());
+        rest = &rest[end + 1..];
+    }
+    entries
 }
 
 fn load_runner(options: Options) -> Result<Runner> {
@@ -286,6 +431,11 @@ fn serve_connection(
     };
     drop(credentials);
     info!(%peer, user = %account.user, "headless session ready");
+    if runner.desktop == Desktop::Gnome
+        && let Some(bus) = &account.bus_address
+    {
+        enable_shell_extension(&account.user, bus);
+    }
 
     runtime.block_on(stream.send(
         protocol::channel::CONTROL,
@@ -720,6 +870,28 @@ fn stop_agent(child: &mut Child) -> io::Result<()> {
         std::thread::sleep(AGENT_POLL);
     }
     child.kill()
+}
+
+#[cfg(test)]
+mod gnome_integration_tests {
+    use super::parse_enabled_extensions;
+
+    #[test]
+    fn enabled_extensions_parse_the_gvariant_string_array() {
+        assert_eq!(
+            parse_enabled_extensions("['a@b', 'c@d']\n"),
+            vec!["a@b".to_string(), "c@d".to_string()]
+        );
+        assert_eq!(
+            parse_enabled_extensions("['urp-disable-screensharing@virtualcable.net']"),
+            vec!["urp-disable-screensharing@virtualcable.net".to_string()]
+        );
+        assert!(parse_enabled_extensions("@as []").is_empty());
+        assert!(parse_enabled_extensions("[]").is_empty());
+        assert!(parse_enabled_extensions("").is_empty());
+        // A truncated value yields what parses, not a panic.
+        assert_eq!(parse_enabled_extensions("['a@b', '"), vec!["a@b".to_string()]);
+    }
 }
 
 #[cfg(test)]

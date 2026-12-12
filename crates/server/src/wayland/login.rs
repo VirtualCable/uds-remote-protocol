@@ -134,6 +134,11 @@ const GNOME_ENV: [(&str, &str); 5] = [
 ];
 /// Freedesktop data dirs of a session when PAM sets none.
 const DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
+/// Data dir prepended to the private session bus's `XDG_DATA_DIRS`: service
+/// files the runner deploys under it shadow the system ones for everything
+/// activated on that bus (e.g. `org.freedesktop.secrets`, which has no
+/// keyring to talk to in a headless session and stalled activations on it).
+pub const DBUS_SHADOW_DIR: &str = "/usr/share/uds-rp";
 /// Where snapd exports the desktop files of snap applications.
 const SNAP_DESKTOP_DIR: &str = "/var/lib/snapd/desktop";
 
@@ -710,6 +715,39 @@ impl Identity {
     }
 }
 
+/// Runs `program` as `user` with a cleared environment plus `env`, capturing
+/// its output. Session setup steps (enabling a Shell extension through
+/// gsettings on the session's private bus) must run with the session's
+/// identity; su/sudo would open a PAM session of their own and pull the setup
+/// away from the runner's control.
+pub fn run_as_user(
+    user: &str,
+    env: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+) -> Result<std::process::Output> {
+    let account = Account::lookup(user)?;
+    let identity = account.identity()?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", SESSION_PATH)
+        .env("HOME", &account.home)
+        .env("USER", user)
+        .env("LOGNAME", user)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null());
+    // SAFETY: the closure runs in the forked child before exec and only calls
+    // libc identity functions with values prepared before the fork.
+    unsafe {
+        command.pre_exec(move || identity.become_user());
+    }
+    command
+        .output()
+        .with_context(|| format!("running {program} as {user}"))
+}
+
 /// File identity of a socket: inode and modification time. The compositor
 /// recreates its socket on every start, so the identity changes even when the
 /// name is an old one.
@@ -998,6 +1036,14 @@ fn spawn_session_bus(
 ) -> Result<(Child, String)> {
     let socket = runtime_dir.join(socket_name);
     let address = format!("unix:path={}", socket.display());
+    // The bus discovers activatable services through its own XDG_DATA_DIRS;
+    // the shadow dir comes first so runner-deployed files win over the system
+    // ones for everything activated on this bus.
+    let data_dirs = pam_env
+        .iter()
+        .find(|(key, _)| key == "XDG_DATA_DIRS")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| DEFAULT_DATA_DIRS.to_string());
     let mut command = Command::new("dbus-daemon");
     command
         .args(["--session", "--nofork", "--nopidfile"])
@@ -1007,6 +1053,7 @@ fn spawn_session_bus(
         .env("USER", user)
         .env("LOGNAME", user)
         .envs(pam_env.iter().cloned())
+        .env("XDG_DATA_DIRS", format!("{DBUS_SHADOW_DIR}:{data_dirs}"))
         .env("HOME", &account.home)
         .env(SESSION_MARKER, marker)
         .env("XDG_RUNTIME_DIR", runtime_dir)
