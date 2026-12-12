@@ -9,7 +9,7 @@
 //! `CaptureRing`; `fill_frame` drains it and turns a starved ring into
 //! silence, like the WASAPI source.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -62,6 +62,7 @@ pub struct PipeWireLoopbackSource {
     /// Ring depth measured at the last [`Self::take_frame`], in milliseconds;
     /// read by `capture_delay_ms` so packets are stamped at capture time.
     last_depth_ms: u32,
+    pushed_bytes: Arc<AtomicU64>,
     primed: bool,
     underrun_samples: u64,
     last_underrun_warn: u64,
@@ -88,6 +89,7 @@ impl PipeWireLoopbackSource {
     ) -> Result<Self> {
         let detached = Self::detached(sample_rate, channels, frame_samples)?;
         let ring = Arc::clone(&detached.ring);
+        let pushed_bytes = Arc::clone(&detached.pushed_bytes);
         let target = target.map(str::to_owned);
         let (negotiated_tx, negotiated_rx) = sync_channel(1);
         let worker = PwWorker::spawn("udsrp-pw-audio", move |mainloop, core| {
@@ -99,6 +101,7 @@ impl PipeWireLoopbackSource {
                 channels,
                 target.as_deref(),
                 negotiated_tx,
+                pushed_bytes,
             )
         })?;
         await_negotiation(&negotiated_rx, NEGOTIATION_TIMEOUT)?;
@@ -122,6 +125,7 @@ impl PipeWireLoopbackSource {
             ring: Arc::new(Mutex::new(CaptureRing::new(samples_per_ms * RING_MS))),
             samples_per_ms,
             last_depth_ms: 0,
+            pushed_bytes: Arc::new(AtomicU64::new(0)),
             capturing: Arc::new(AtomicBool::new(true)),
             prime_samples: samples_per_ms * PRIME_MS,
             primed: false,
@@ -205,6 +209,10 @@ impl AudioSource for PipeWireLoopbackSource {
         self.last_depth_ms
     }
 
+    fn captured_bytes(&self) -> u64 {
+        self.pushed_bytes.load(Ordering::Relaxed)
+    }
+
     fn fill_frame(&mut self, out: &mut [i16]) -> Result<()> {
         let expected = self.frame_samples * usize::from(self.channels);
         anyhow::ensure!(
@@ -230,8 +238,10 @@ struct LoopbackData {
     out_rate: u32,
     out_channels: u8,
     negotiated: SyncSender<()>,
+    pushed_bytes: Arc<AtomicU64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connect_loopback(
     mainloop: &pw::main_loop::MainLoopRc,
     core: pw::core::CoreRc,
@@ -240,6 +250,7 @@ fn connect_loopback(
     channels: u8,
     target: Option<&str>,
     negotiated: SyncSender<()>,
+    pushed_bytes: Arc<AtomicU64>,
 ) -> Result<StreamGuard<LoopbackData>> {
     let mut props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
@@ -258,6 +269,7 @@ fn connect_loopback(
         out_rate: rate,
         out_channels: channels,
         negotiated,
+        pushed_bytes,
     };
     let listener = stream
         .add_local_listener_with_user_data(data)
@@ -322,6 +334,8 @@ fn on_loopback_buffer(stream: &pw::stream::Stream, data: &mut LoopbackData) {
         return;
     };
     let packet = chunk_bytes(bytes, offset, size);
+    data.pushed_bytes
+        .fetch_add(u64::from(size), Ordering::Relaxed);
     let mut ring = data.ring.lock().unwrap_or_else(PoisonError::into_inner);
     pipeline.push_packet(packet, usize::MAX, false, &mut ring);
 }

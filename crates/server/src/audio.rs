@@ -42,6 +42,12 @@ pub trait AudioSource: Send {
     fn capture_delay_ms(&self) -> u32 {
         0
     }
+
+    /// Raw bytes delivered by the capture backend so far (lab diagnostic
+    /// for clock-drift measurement; zero when the source does not count).
+    fn captured_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Default keepalive cadence for silent frames (PoC-level DTX, §9.1): one

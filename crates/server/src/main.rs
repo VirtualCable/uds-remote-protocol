@@ -1335,6 +1335,7 @@ fn spawn_audio(
         let mut level_sq = 0u64;
         let mut level_samples = 0u64;
         let mut level_last = Instant::now();
+        let mut level_last_bytes = 0u64;
         loop {
             // Same liveness rule as the capture thread: die with the session.
             if tx.is_closed() {
@@ -1360,9 +1361,19 @@ fn spawn_audio(
                 } else {
                     (level_sq as f64 / level_samples as f64).sqrt()
                 };
+                let captured_now = source.captured_bytes();
+                let elapsed_secs = level_last.elapsed().as_secs_f64();
+                let bytes_per_sec = if elapsed_secs > 0.0 {
+                    ((captured_now - level_last_bytes) as f64 / elapsed_secs).round() as u64
+                } else {
+                    0
+                };
+                level_last_bytes = captured_now;
                 info!(
                     peak = level_peak,
                     rms = (rms * 10.0).round() / 10.0,
+                    depth_ms = source.capture_delay_ms(),
+                    capture_bps = bytes_per_sec,
                     "audio source level"
                 );
                 level_peak = 0;
