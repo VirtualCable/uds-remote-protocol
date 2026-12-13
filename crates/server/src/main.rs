@@ -1480,9 +1480,9 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
     };
     match kind {
         "synthetic" => Some(synthetic()),
-        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
         "pipewire" => pipewire_loopback(preset, true),
-        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        #[cfg(not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))))]
         "pipewire" => {
             error!("--audio-source pipewire needs Linux with the wayland feature; audio disabled");
             None
@@ -1520,7 +1520,7 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
                 );
                 None
             }
-            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
             {
                 pipewire_loopback(preset, false)
             }
@@ -1528,7 +1528,7 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
             // generator to a user either: audio stays disabled.
             #[cfg(not(any(
                 all(windows, feature = "windows-capture"),
-                all(target_os = "linux", feature = "wayland")
+                all(target_os = "linux", any(feature = "wayland", feature = "x11"))
             )))]
             {
                 warn!("no audio backend on this platform; audio disabled");
@@ -1542,7 +1542,7 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
 fn pipewire_loopback(preset: &AudioPreset, explicit: bool) -> Option<Box<dyn AudioSource>> {
     match server::audio_pipewire::PipeWireLoopbackSource::new(
         preset.sample_rate,
@@ -2226,12 +2226,13 @@ type WaylandParts = (
 
 /// Opens the Wayland portal session (consent dialog included) on a blocking
 /// thread, so the async session loop keeps running while the user answers it.
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
 async fn open_wayland(args: &Args) -> Result<WaylandParts> {
     #[cfg(feature = "wayland-headless")]
     if args.source == "wayland-headless" {
         return open_headless();
     }
+    #[cfg(feature = "wayland")]
     if args.source == "mutter" {
         return open_mutter().await;
     }
@@ -2239,21 +2240,26 @@ async fn open_wayland(args: &Args) -> Result<WaylandParts> {
     if args.source == "kwin" {
         return open_kwin().await;
     }
-    if args.source != "wayland" {
-        return Ok((None, None));
+    #[cfg(feature = "x11")]
+    if args.source == "x11" {
+        return open_x11().await;
     }
-    let restore_token_path = match &args.wayland_restore_token {
-        Some(path) => path.clone(),
-        None => server::wayland::default_restore_token_path().context(
-            "no per-user state directory for the portal restore token; pass --wayland-restore-token",
-        )?,
-    };
-    let options = server::wayland::WaylandOptions { restore_token_path };
-    let session = tokio::task::spawn_blocking(move || server::wayland::open(&options))
-        .await
-        .context("the Wayland session task stopped")??;
-    let injector: Box<dyn server::input::InputInjector> = Box::new(session.injector);
-    Ok((Some(Box::new(session.capture)), Some(injector)))
+    #[cfg(feature = "wayland")]
+    if args.source == "wayland" {
+        let restore_token_path = match &args.wayland_restore_token {
+            Some(path) => path.clone(),
+            None => server::wayland::default_restore_token_path().context(
+                "no per-user state directory for the portal restore token; pass --wayland-restore-token",
+            )?,
+        };
+        let options = server::wayland::WaylandOptions { restore_token_path };
+        let session = tokio::task::spawn_blocking(move || server::wayland::open(&options))
+            .await
+            .context("the Wayland session task stopped")??;
+        let injector: Box<dyn server::input::InputInjector> = Box::new(session.injector);
+        return Ok((Some(Box::new(session.capture)), Some(injector)));
+    }
+    Ok((None, None))
 }
 
 /// Opens the headless compositor session the service started for this user:
@@ -2302,7 +2308,19 @@ async fn open_kwin() -> Result<WaylandParts> {
     Ok((Some(capture), Some(injector)))
 }
 
-#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+/// Opens the X11 session the runner started for this user: capture through
+/// MIT-SHM/XDamage and input through XTest.
+#[cfg(all(target_os = "linux", feature = "x11"))]
+async fn open_x11() -> Result<WaylandParts> {
+    let (capture, injector) = tokio::task::spawn_blocking(server::x11::open)
+        .await
+        .context("the X11 session task stopped")??;
+    let capture: WaylandCapturePart = Box::new(capture);
+    let injector: Box<dyn server::input::InputInjector> = Box::new(injector);
+    Ok((Some(capture), Some(injector)))
+}
+
+#[cfg(not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))))]
 async fn open_wayland(args: &Args) -> Result<WaylandParts> {
     let _ = args;
     Ok((None, None))
@@ -2383,7 +2401,7 @@ fn setup_mic(args: &Args) -> Option<std::sync::mpsc::SyncSender<Vec<u8>>> {
             return None;
         }
     } else if args.mic_sink == "pipewire" {
-        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
         {
             match server::mic_pipewire::PipeWireMicSink::new() {
                 Ok(s) => Box::new(s),
@@ -2393,9 +2411,9 @@ fn setup_mic(args: &Args) -> Option<std::sync::mpsc::SyncSender<Vec<u8>>> {
                 }
             }
         }
-        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        #[cfg(not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))))]
         {
-            warn!("--mic-sink pipewire needs Linux with the wayland feature; audio-in disabled");
+            warn!("--mic-sink pipewire needs Linux with the wayland or x11 feature; audio-in disabled");
             return None;
         }
     } else if let Some(path) = args.mic_sink.strip_prefix("wav:") {
@@ -4629,7 +4647,7 @@ enum Source {
         /// Keeps the last captured frame alive so the encoder can borrow it.
         last: Option<server::capture::CapturedFrame>,
     },
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
     Wayland {
         source: Box<dyn server::capture::FrameSource + Send>,
         /// Keeps the last captured frame alive so the encoder can borrow it.
@@ -4639,9 +4657,9 @@ enum Source {
 
 /// The Wayland portal capture handed from the session setup to the capture
 /// thread. Taken once: a restarted capture needs a new portal session.
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
 type WaylandCapturePart = Box<dyn server::capture::FrameSource + Send>;
-#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+#[cfg(not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))))]
 type WaylandCapturePart = std::convert::Infallible;
 
 impl Source {
@@ -4655,7 +4673,7 @@ impl Source {
     ) -> Result<Self> {
         let _ = selector; // used only by the Windows DXGI arm
         let _ = stop; // used only by the Windows DXGI arm
-        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        #[cfg(not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))))]
         let _ = wayland; // used only by the Linux Wayland arm
         match kind {
             "synthetic" => Ok(Self::Synthetic(SyntheticSource::new(width, height))),
@@ -4665,8 +4683,8 @@ impl Source {
                 source.set_stop(Arc::clone(stop));
                 Ok(Self::Dxgi { source, last: None })
             }
-            #[cfg(all(target_os = "linux", feature = "wayland"))]
-            "wayland" | "wayland-headless" | "mutter" | "kwin" => match wayland {
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+            "wayland" | "wayland-headless" | "mutter" | "kwin" | "x11" => match wayland {
                 Some(source) => Ok(Self::Wayland { source, last: None }),
                 None => bail!(
                     "the Wayland portal session is not open; a restarted capture needs a new one"
@@ -4687,7 +4705,7 @@ impl Source {
                 use server::capture::FrameSource as _;
                 source.dimensions()
             }
-            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
             Self::Wayland { source, .. } => source.dimensions(),
         }
     }
@@ -4719,7 +4737,7 @@ impl Source {
                     _ => Ok(None),
                 }
             }
-            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
             Self::Wayland { source, last } => {
                 *last = source.next_frame(timeout)?;
                 match last {
@@ -4745,7 +4763,7 @@ impl Source {
                 use server::capture::FrameSource as _;
                 source.take_cursor_update()
             }
-            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
             Self::Wayland { .. } => None,
         }
     }

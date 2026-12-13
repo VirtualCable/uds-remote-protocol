@@ -38,6 +38,9 @@ wayland-headless = [
     "dep:wayland-protocols-wlr",
     "dep:xkbcommon",
 ]
+# X11 backend for desktops without a Wayland session (XFCE, MATE, LXDE...):
+# Xvfb as the display, XShm/XDamage for capture and XTest for input.
+x11 = ["dep:x11rb", "dep:libc", "dep:pipewire"]
 
 [dependencies]
 protocol.workspace = true
@@ -67,6 +70,7 @@ wayland-protocols-misc = { version = "0.3", features = ["client"], optional = tr
 wayland-protocols-plasma = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
 xkbcommon = { version = "0.9", optional = true }
+x11rb = { version = "0.14", default-features = false, features = ["xtest", "damage", "shm", "xfixes"], optional = true }
 
 [[bin]]
 name = "login-probe"

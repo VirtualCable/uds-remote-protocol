@@ -24,16 +24,17 @@ mod frame_slot;
 #[cfg(feature = "wayland-headless")]
 pub mod headless;
 mod input;
-pub mod keymap;
 #[cfg(feature = "wayland-headless")]
 pub mod kwin;
 #[cfg(feature = "wayland-headless")]
 pub mod login;
 pub mod mutter;
 mod pixels;
-mod pointer;
 mod portal;
 mod restore_token;
+
+pub use crate::keymap;
+pub(crate) use crate::pointer;
 
 use std::path::PathBuf;
 use std::time::Duration;

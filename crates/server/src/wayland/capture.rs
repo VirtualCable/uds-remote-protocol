@@ -7,7 +7,6 @@
 //! on a thread and publishes every buffer as a full-frame BGRA image.
 
 use std::os::fd::OwnedFd;
-use std::sync::Once;
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result};
@@ -19,12 +18,11 @@ use tracing::{debug, warn};
 use super::frame_slot::FrameSlot;
 use super::pixels::{self, PixelFormat};
 use super::portal::PortalStream;
+use crate::audio_pipewire::PIPEWIRE_INIT;
 use crate::capture::{CapturedFrame, Rect};
 
 const FALLBACK_SIZE: (u32, u32) = (1920, 1080);
 const MAX_SIZE: u32 = 16384;
-
-pub(crate) static PIPEWIRE_INIT: Once = Once::new();
 
 /// A running PipeWire consumer. Dropping it stops the loop and joins the thread.
 pub struct PipeWireCapture {

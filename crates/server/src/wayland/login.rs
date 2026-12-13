@@ -118,6 +118,9 @@ pub enum Desktop {
     /// Headless KWin (virtual backend) with a Plasma shell, read through its
     /// zkde_screencast stream, driven through org_kde_kwin_fake_input.
     Kde,
+    /// Xvfb display with an X11 desktop (XFCE, MATE, LXDE...), read through
+    /// MIT-SHM/XDamage, driven through XTest.
+    X11,
 }
 
 /// Environment of a headless sway session.
@@ -156,6 +159,12 @@ const KDE_ENV: [(&str, &str); 7] = [
     ("KDE_SESSION_VERSION", "6"),
     ("KWIN_COMPOSE", "O2"),
 ];
+/// Environment of the Xvfb server. The X desktop's own components get theirs
+/// from the runner; the server itself only needs the session type marker.
+const X11_ENV: [(&str, &str); 1] = [("XDG_SESSION_TYPE", "x11")];
+/// First display number tried for a session's Xvfb; low numbers belong to
+/// consoles and display managers.
+const X11_DISPLAY_BASE: u32 = 99;
 /// Freedesktop data dirs of a session when PAM sets none.
 const DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
 /// Data dir prepended to the private session bus's `XDG_DATA_DIRS`: service
@@ -197,6 +206,7 @@ impl Desktop {
             Self::Sway => "/usr/bin/sway",
             Self::Gnome => "/usr/bin/gnome-shell",
             Self::Kde => "/usr/bin/kwin_wayland",
+            Self::X11 => "/usr/bin/Xvfb",
         }
     }
 
@@ -207,6 +217,7 @@ impl Desktop {
             Self::Sway => "wayland-headless",
             Self::Gnome => "mutter",
             Self::Kde => "kwin",
+            Self::X11 => "x11",
         }
     }
 
@@ -229,6 +240,16 @@ impl Desktop {
                 socket.unwrap_or(GNOME_SOCKET_PREFIX),
             ],
             (Self::Kde, _) => vec!["--virtual", "-s", socket.unwrap_or(KWIN_SOCKET_PREFIX)],
+            // For X11 `socket` carries the display name (":99"); DAMAGE, XTEST
+            // and MIT-SHM are static Xvfb extensions, always on.
+            (Self::X11, _) => vec![
+                socket.unwrap_or(":99"),
+                "-screen",
+                "0",
+                "1920x1080x24",
+                "-nolisten",
+                "tcp",
+            ],
         }
     }
 
@@ -239,14 +260,16 @@ impl Desktop {
             Self::Sway => &WLROOTS_ENV,
             Self::Gnome => &GNOME_ENV,
             Self::Kde => &KDE_ENV,
+            Self::X11 => &X11_ENV,
         }
     }
 
-    /// Whether the session gets a private session bus. GNOME Shell, KWin and
-    /// their services talk over it, and the agent reaches them through it.
+    /// Whether the session gets a private session bus. GNOME Shell, KWin, the
+    /// X desktops and their services talk over it, and the agent reaches them
+    /// through it.
     #[must_use]
     pub fn needs_session_bus(self) -> bool {
-        matches!(self, Self::Gnome | Self::Kde)
+        matches!(self, Self::Gnome | Self::Kde | Self::X11)
     }
 
     /// Prefix of the compositor's socket name, for a desktop that listens on a
@@ -255,11 +278,21 @@ impl Desktop {
     #[must_use]
     pub fn socket_prefix(self) -> Option<&'static str> {
         match self {
-            Self::Sway => None,
+            Self::Sway | Self::X11 => None,
             Self::Gnome => Some(GNOME_SOCKET_PREFIX),
             Self::Kde => Some(KWIN_SOCKET_PREFIX),
         }
     }
+}
+
+/// First X display number nobody listens on: neither a lock file nor a socket
+/// of an earlier server. Sessions start at [`X11_DISPLAY_BASE`].
+#[must_use]
+pub fn free_x11_display() -> Option<u32> {
+    (X11_DISPLAY_BASE..X11_DISPLAY_BASE + 100).find(|number| {
+        !Path::new(&format!("/tmp/.X{number}-lock")).exists()
+            && !Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+    })
 }
 
 /// A socket name no earlier session used: `prefix` and this session's marker.
@@ -325,7 +358,7 @@ impl UserSession {
         // reads that directory as root.
         let runtime_dir = PathBuf::from(format!("/run/user/{}", account.uid));
         check_runtime_dir(&runtime_dir, account.uid)?;
-        if request.desktop == Desktop::Kde {
+        if matches!(request.desktop, Desktop::Kde | Desktop::X11) {
             ensure_pipewire(&account, &runtime_dir);
         }
         let before = wayland_sockets(&runtime_dir)?;

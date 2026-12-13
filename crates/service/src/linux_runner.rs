@@ -31,7 +31,7 @@ use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
 use server::wayland::keymap;
 use server::wayland::login::{
     DBUS_SHADOW_DIR, Desktop, SESSION_MARKER, SessionRequest, UserSession, end_orphaned_sessions,
-    run_as_user, spawn_as_user, unique_socket_name,
+    free_x11_display, run_as_user, spawn_as_user, unique_socket_name,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -201,7 +201,8 @@ fn parse_desktop(value: &str) -> Result<Desktop> {
         "sway" => Ok(Desktop::Sway),
         "gnome" => Ok(Desktop::Gnome),
         "kde" => Ok(Desktop::Kde),
-        other => bail!("unknown desktop {other}; use sway, gnome or kde"),
+        "x11" => Ok(Desktop::X11),
+        other => bail!("unknown desktop {other}; use sway, gnome, kde or x11"),
     }
 }
 
@@ -421,6 +422,71 @@ fn start_kde_desktop(account: &Account, marker: &str) {
     }
 }
 
+/// X desktops served, in preference order: (session program, XDG desktop name).
+const X11_SESSIONS: [(&str, &str); 3] = [
+    ("startxfce4", "XFCE"),
+    ("mate-session", "MATE"),
+    ("startlxde", "LXDE"),
+];
+
+/// Starts the X desktop of the session and points its keymap at the system's,
+/// so the scancodes the client sends mean the same keys they do on a console.
+fn start_x11_desktop(account: &Account, marker: &str) {
+    let user = account.user.as_str();
+    let runtime_dir = account.runtime_dir.to_string_lossy().into_owned();
+    let display = account.display.to_string_lossy().into_owned();
+    let Some((program, xdg)) = X11_SESSIONS
+        .iter()
+        .find(|(program, _)| Path::new("/usr/bin").join(program).exists())
+    else {
+        warn!(user, "no X desktop session found (startxfce4, mate-session, startlxde); the display stays empty");
+        return;
+    };
+    let Some(bus) = account.bus_address.as_deref() else {
+        warn!(user, "X11 session has no private bus; the desktop is not started");
+        return;
+    };
+    let env = [
+        ("XDG_RUNTIME_DIR", runtime_dir.as_str()),
+        ("DISPLAY", display.as_str()),
+        ("DBUS_SESSION_BUS_ADDRESS", bus),
+        ("XDG_CURRENT_DESKTOP", xdg),
+        ("XDG_SESSION_DESKTOP", xdg),
+        ("XDG_SESSION_TYPE", "x11"),
+        ("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+        ("LANG", "C.UTF-8"),
+        (SESSION_MARKER, marker),
+    ];
+    match spawn_as_user(user, &env, program, &[]) {
+        Ok(_child) => info!(user, program, "X desktop session started"),
+        Err(err) => {
+            warn!(user, program, error = %format!("{err:#}"), "cannot start the X desktop session");
+            return;
+        }
+    }
+    let names = keymap::system_names();
+    let mut args = vec![
+        "-rules", names.rules.as_str(),
+        "-model", names.model.as_str(),
+        "-layout", names.layout.as_str(),
+    ];
+    if !names.variant.is_empty() {
+        args.extend(["-variant", names.variant.as_str()]);
+    }
+    if !names.options.is_empty() {
+        args.extend(["-option", names.options.as_str()]);
+    }
+    match run_as_user(user, &[("DISPLAY", display.as_str())], "setxkbmap", &args) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot apply the system keyboard layout");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot apply the system keyboard layout");
+        }
+    }
+}
+
 /// The quoted entries of a GVariant string array (`['a@b', 'c']`, `@as []`).
 fn parse_enabled_extensions(value: &str) -> Vec<String> {
     let mut entries = Vec::new();
@@ -544,15 +610,29 @@ fn serve_connection(
     let mut session = login(&runner, &credentials.user, &credentials.password)?;
     let bus_address = session.bus_address().map(str::to_owned);
     let socket_path = session.socket().to_path_buf();
-    let runtime_dir = socket_path
-        .parent()
-        .context("the compositor socket has no directory")?
-        .to_path_buf();
-    let display = socket_path
-        .file_name()
-        .context("the compositor socket has no name")?
-        .to_os_string();
     let (uid, gid) = session.ids();
+    // The X11 socket lives in the shared /tmp/.X11-unix, not in the account's
+    // runtime directory, and its display is the socket name with a colon.
+    let runtime_dir = if runner.desktop == Desktop::X11 {
+        PathBuf::from(format!("/run/user/{uid}"))
+    } else {
+        socket_path
+            .parent()
+            .context("the compositor socket has no directory")?
+            .to_path_buf()
+    };
+    let display = if runner.desktop == Desktop::X11 {
+        let name = socket_path
+            .file_name()
+            .context("the compositor socket has no name")?
+            .to_string_lossy();
+        std::ffi::OsString::from(format!(":{}", name.trim_start_matches('X')))
+    } else {
+        socket_path
+            .file_name()
+            .context("the compositor socket has no name")?
+            .to_os_string()
+    };
     let account = Account {
         user: credentials.user.clone(),
         runtime_dir,
@@ -571,6 +651,9 @@ fn serve_connection(
     }
     if runner.desktop == Desktop::Kde {
         start_kde_desktop(&account, session.marker());
+    }
+    if runner.desktop == Desktop::X11 {
+        start_x11_desktop(&account, session.marker());
     }
 
     runtime.block_on(stream.send(
@@ -819,10 +902,22 @@ fn login(runner: &Runner, user: &str, password: &str) -> Result<UserSession> {
         .compositor_config
         .as_ref()
         .map(|path| path.display().to_string());
-    let socket = runner.desktop.socket_prefix().map(unique_socket_name);
-    let compositor_args = runner
-        .desktop
-        .compositor_args(config.as_deref(), socket.as_deref());
+    // X11 displays are numbered, not named: the first free one becomes both
+    // the Xvfb argument and the socket the session waits for.
+    let x11_display = if runner.desktop == Desktop::X11 {
+        Some(free_x11_display().context("no free X11 display")?)
+    } else {
+        None
+    };
+    let x11_name = x11_display.map(|number| format!(":{number}"));
+    let socket = match x11_display {
+        Some(number) => Some(format!("/tmp/.X11-unix/X{number}")),
+        None => runner.desktop.socket_prefix().map(unique_socket_name),
+    };
+    let compositor_args = runner.desktop.compositor_args(
+        config.as_deref(),
+        x11_name.as_deref().or(socket.as_deref()),
+    );
     UserSession::start(&SessionRequest {
         user,
         password,
@@ -868,13 +963,17 @@ fn agent_command(server: &Path, source: &str, account: &Account) -> Command {
         .arg(account.spool_dir())
         .env_clear()
         .env("XDG_RUNTIME_DIR", &account.runtime_dir)
-        .env("WAYLAND_DISPLAY", &account.display)
         .env("HOME", &account.runtime_dir)
         .env("USER", &account.user)
         .env("LOGNAME", &account.user)
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("RUST_LOG", "info")
         .current_dir(&account.runtime_dir);
+    if source == "x11" {
+        command.env("DISPLAY", &account.display);
+    } else {
+        command.env("WAYLAND_DISPLAY", &account.display);
+    }
     if let Some(address) = &account.bus_address {
         command.env("DBUS_SESSION_BUS_ADDRESS", address);
     }
