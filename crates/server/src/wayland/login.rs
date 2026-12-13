@@ -251,7 +251,9 @@ impl Desktop {
                 socket.unwrap_or(KWIN_SOCKET_PREFIX),
             ],
             // For X11 `socket` carries the display name (":99"); DAMAGE, XTEST
-            // and MIT-SHM are static Xvfb extensions, always on.
+            // and MIT-SHM are static Xvfb extensions, always on. Without
+            // -noreset Xvfb regenerates whenever its last client leaves, which
+            // drops the keymap the runner applies before the desktop connects.
             (Self::X11, _) => vec![
                 socket.unwrap_or(":99"),
                 "-screen",
@@ -259,6 +261,7 @@ impl Desktop {
                 "1920x1080x24",
                 "-nolisten",
                 "tcp",
+                "-noreset",
             ],
         }
     }
@@ -1639,5 +1642,11 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn the_x_server_keeps_its_keymap_between_clients() {
+        let args = super::Desktop::X11.compositor_args(None, Some(":99"));
+        assert!(args.contains(&"-noreset"));
     }
 }
