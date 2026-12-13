@@ -344,6 +344,15 @@ impl X11Injector {
     }
 }
 
+/// Protocol wheel detents are 120 units (one notch); sub-notch touchpad
+/// deltas round to the nearest click but always move at least one.
+fn detents_to_clicks(units: i32) -> i32 {
+    if units == 0 {
+        return 0;
+    }
+    ((units + 60) / 120).max(1)
+}
+
 impl InputInjector for X11Injector {
     fn key(&mut self, down: bool, scancode: u16, extended: bool) {
         let Some(code) = keymap::evdev_keycode(scancode, extended) else {
@@ -386,21 +395,22 @@ impl InputInjector for X11Injector {
     }
 
     fn pointer_wheel(&mut self, delta: i16, hdelta: i16) {
-        let vertical = pointer::vertical_steps(delta);
-        // Protocol wheel is positive for up; X serves up as button 4.
-        let (button, times) = if vertical > 0 {
-            (WHEEL_UP, vertical)
+        // The protocol wheel arrives in Windows-style detents (120 = one
+        // wheel notch, positive = up). X wants one button click per notch:
+        // 4/5 for up/down, 6/7 for left/right — no sign flip, unlike the
+        // portal axis convention.
+        let (button, times) = if delta > 0 {
+            (WHEEL_UP, i32::from(delta))
         } else {
-            (WHEEL_DOWN, -vertical)
+            (WHEEL_DOWN, -i32::from(delta))
         };
-        self.click(button, times);
-        let horizontal = pointer::horizontal_steps(hdelta);
-        let (button, times) = if horizontal > 0 {
-            (WHEEL_RIGHT, horizontal)
+        self.click(button, detents_to_clicks(times));
+        let (button, times) = if hdelta > 0 {
+            (WHEEL_RIGHT, i32::from(hdelta))
         } else {
-            (WHEEL_LEFT, -horizontal)
+            (WHEEL_LEFT, -i32::from(hdelta))
         };
-        self.click(button, times);
+        self.click(button, detents_to_clicks(times));
     }
 
     fn sync_modifiers(&mut self, caps_lock: bool, num_lock: bool, scroll_lock: bool) {
@@ -445,5 +455,15 @@ mod tests {
         injector.key(true, 0x1E, false);
         injector.key(false, 0x1E, false);
         println!("x11 screen {width}x{height}, first frame ok");
+    }
+
+    #[test]
+    fn wheel_detents_round_to_clicks() {
+        assert_eq!(detents_to_clicks(0), 0);
+        assert_eq!(detents_to_clicks(120), 1);
+        assert_eq!(detents_to_clicks(240), 2);
+        assert_eq!(detents_to_clicks(30), 1, "a small touchpad delta still scrolls");
+        assert_eq!(detents_to_clicks(179), 1);
+        assert_eq!(detents_to_clicks(180), 2);
     }
 }
