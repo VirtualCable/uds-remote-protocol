@@ -42,8 +42,9 @@ use super::{FORMAT_TIMEOUT, WaylandCapture, keymap, pointer};
 use crate::capture::{CapturedFrame, FrameSource};
 use crate::input::InputInjector;
 
-/// `zkde_screencast_unstable_v1` pointer mode: no cursor drawn into the frames.
-const POINTER_HIDDEN: u32 = 1;
+/// `zkde_screencast_unstable_v1` pointer mode: no cursor drawn into the
+/// frames; shape and position travel as `SPA_META_Cursor` PipeWire metadata.
+const POINTER_METADATA: u32 = 4;
 /// Axes of `org_kde_kwin_fake_input.axis`, as in `wl_pointer.axis`.
 const AXIS_VERTICAL: u32 = 0;
 const AXIS_HORIZONTAL: u32 = 1;
@@ -234,7 +235,7 @@ pub fn open(_runtime_dir: &Path) -> Result<(KwinCapture, KwinInjector)> {
         .roundtrip(&mut state)
         .context("the KWin session did not answer the global binds")?;
 
-    let stream = screencast.stream_output(&output, POINTER_HIDDEN, &qh, ());
+    let stream = screencast.stream_output(&output, POINTER_METADATA, &qh, ());
     let deadline = Instant::now() + SETUP_TIMEOUT;
     while state.node.is_none() && state.failed.is_none() {
         if Instant::now() >= deadline {
@@ -251,7 +252,7 @@ pub fn open(_runtime_dir: &Path) -> Result<(KwinCapture, KwinInjector)> {
     let node_id = state.node.expect("checked above");
 
     let slot = FrameSlot::new();
-    let cursor = crate::wayland::capture::CursorSlot::new();
+    let cursor = crate::wayland::capture::CursorSlot::new_premultiplied();
     let pipewire = PipeWireCapture::start_daemon(node_id, slot.clone(), cursor.clone())?;
     let (width, height) = slot
         .wait_geometry(FORMAT_TIMEOUT)
