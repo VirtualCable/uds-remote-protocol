@@ -71,6 +71,7 @@ impl StandaloneProvider {
             console_conflict_reveal_user: standalone.console_conflict_reveal_user,
             console_conflict_timeout_secs: standalone.console_conflict_timeout_secs,
             console_takeover: standalone.console_takeover,
+            desktop: standalone.desktop.clone(),
             notify: None,
         };
         Ok(Self {

@@ -300,6 +300,10 @@ pub const SESSION_END_CONSOLE_BUSY: u8 = 1;
 /// `SessionEnd` reason: the connecting user refused the console takeover
 /// (or the ask timed out) under policy `ask` (§18.53).
 pub const SESSION_END_DENIED_BY_USER: u8 = 2;
+/// `SessionEnd` reason: the ticket asked for a desktop the host cannot
+/// serve, and the configured default is unavailable too. The requested
+/// name is in the server log.
+pub const SESSION_END_INVALID_DESKTOP: u8 = 3;
 
 /// `ConsoleConflict` state: the console session is active.
 pub const CONSOLE_STATE_ACTIVE: u8 = 0;

@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Andres Schumann, aschumann at virtualcable dot es
+//          Adolfo Gómez, dkmaster at dkmon dot com
 
 //! Set 1 scancodes (with the `0xE0` extended flag) to Linux evdev key codes,
 //! the values `NotifyKeyboardKeycode` takes. Only key positions are mapped:
@@ -9,7 +10,61 @@
 
 const KEY_SYSRQ: i32 = 99;
 
+/// XKB names for the keymaps the agent compiles (the virtual keyboard's
+/// uploaded keymap) and for the session layout the runner applies. The
+/// remote layout belongs to the golden image: the admin sets it with
+/// `localectl set-x11-keymap` (Debian stores it in /etc/default/keyboard),
+/// and the scancodes the client sends are interpreted with it. The
+/// `XKB_DEFAULT_*` environment variables win over the file, and "us" is the
+/// final fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XkbNames {
+    /// XKB rules set ("evdev").
+    pub rules: String,
+    /// Keyboard model ("pc105").
+    pub model: String,
+    /// Layout name ("es", "us", "de", …).
+    pub layout: String,
+    /// Layout variant, or empty for none.
+    pub variant: String,
+    /// XKB options, or empty for none.
+    pub options: String,
+}
+
+/// The system's XKB names: environment first, /etc/default/keyboard next.
+#[must_use]
+pub fn system_names() -> XkbNames {
+    let file = std::fs::read_to_string("/etc/default/keyboard").unwrap_or_default();
+    names_from(&file, |key| std::env::var(key).ok())
+}
+
+fn names_from(file: &str, env: impl Fn(&str) -> Option<String>) -> XkbNames {
+    let file_value = |key: &str| {
+        file.lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim() == key)
+            .and_then(|(_, value)| {
+                let value = value.trim().trim_matches('"');
+                (!value.is_empty()).then(|| value.to_string())
+            })
+    };
+    let pick = |env_key: &str, file_key: &str, fallback: &str| {
+        env(env_key)
+            .filter(|value| !value.is_empty())
+            .or_else(|| file_value(file_key))
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    XkbNames {
+        rules: pick("XKB_DEFAULT_RULES", "XKBRULES", "evdev"),
+        model: pick("XKB_DEFAULT_MODEL", "XKBMODEL", "pc105"),
+        layout: pick("XKB_DEFAULT_LAYOUT", "XKBLAYOUT", "us"),
+        variant: pick("XKB_DEFAULT_VARIANT", "XKBVARIANT", ""),
+        options: pick("XKB_DEFAULT_OPTIONS", "XKBOPTIONS", ""),
+    }
+}
+
 /// evdev code of a Set 1 scancode, or `None` when the key has no mapping.
+#[must_use]
 pub fn evdev_keycode(scancode: u16, extended: bool) -> Option<i32> {
     if extended {
         extended_keycode(scancode)
@@ -65,7 +120,7 @@ fn extended_keycode(scancode: u16) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::evdev_keycode;
+    use super::{evdev_keycode, names_from};
 
     #[test]
     fn plain_keys_carry_their_evdev_code() {
@@ -96,5 +151,33 @@ mod tests {
         assert_eq!(evdev_keycode(0x00, false), None);
         assert_eq!(evdev_keycode(0x59, false), None);
         assert_eq!(evdev_keycode(0x7F, true), None);
+    }
+
+    #[test]
+    fn the_system_names_come_from_the_keyboard_file() {
+        let file = "# comment\nXKBMODEL=\"pc105\"\nXKBLAYOUT=\"es\"\nXKBVARIANT=\"\"\nBACKSPACE=\"guess\"\n";
+        let names = names_from(file, |_| None);
+        assert_eq!(names.model, "pc105");
+        assert_eq!(names.layout, "es");
+        assert_eq!(names.variant, "");
+        assert_eq!(names.rules, "evdev");
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_keyboard_file() {
+        let file = "XKBLAYOUT=\"es\"\n";
+        let names = names_from(file, |key| {
+            (key == "XKB_DEFAULT_LAYOUT").then(|| "de".to_string())
+        });
+        assert_eq!(names.layout, "de");
+        // An empty environment value does not override the file.
+        let names = names_from(file, |key| (key == "XKB_DEFAULT_LAYOUT").then(String::new));
+        assert_eq!(names.layout, "es");
+    }
+
+    #[test]
+    fn without_file_or_environment_the_layout_is_us() {
+        let names = names_from("", |_| None);
+        assert_eq!(names.layout, "us");
     }
 }

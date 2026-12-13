@@ -37,6 +37,7 @@ use super::frame_slot::FrameSlot;
 use super::keymap;
 use super::pointer;
 use super::portal::PortalStream;
+use super::capture::CursorSlot;
 use super::{FORMAT_TIMEOUT, WaylandCapture};
 use crate::input::InputInjector;
 
@@ -48,8 +49,11 @@ const REMOTE_DESKTOP: &str = "org.gnome.Mutter.RemoteDesktop";
 const REMOTE_DESKTOP_PATH: &str = "/org/gnome/Mutter/RemoteDesktop";
 const REMOTE_DESKTOP_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-/// `cursor-mode` 1 draws the pointer into the frames, as the portal path does.
-const CURSOR_EMBEDDED: u32 = 1;
+/// `cursor-mode` 2 keeps the pointer out of the frames and reports it as
+/// PipeWire cursor metadata instead (position, hotspot and bitmap), which
+/// the cursor channel forwards to the client. Mode 1 would draw it into
+/// the frames: the user then sees a lagging second pointer chasing theirs.
+const CURSOR_METADATA: u32 = 2;
 /// Axes of `NotifyPointerAxisDiscrete`, as in the portal's RemoteDesktop spec.
 const AXIS_VERTICAL: u32 = 0;
 const AXIS_HORIZONTAL: u32 = 1;
@@ -88,6 +92,8 @@ enum MutterCommand {
 /// Keyboard and pointer of a started GNOME session. Dropping it ends the session.
 pub struct MutterInjector {
     queue: Arc<InputQueue>,
+    vertical_remainder: i32,
+    horizontal_remainder: i32,
 }
 
 impl Drop for MutterInjector {
@@ -222,16 +228,25 @@ impl InputInjector for MutterInjector {
     }
 
     fn pointer_wheel(&mut self, delta: i16, hdelta: i16) {
-        if delta != 0 {
+        // NotifyPointerAxisDiscrete counts clicks, not protocol delta units.
+        let vertical = pointer::discrete_clicks(
+            &mut self.vertical_remainder,
+            pointer::vertical_steps(delta),
+        );
+        if vertical != 0 {
             self.send(MutterCommand::Scroll {
                 axis: AXIS_VERTICAL,
-                steps: pointer::vertical_steps(delta),
+                steps: vertical,
             });
         }
-        if hdelta != 0 {
+        let horizontal = pointer::discrete_clicks(
+            &mut self.horizontal_remainder,
+            pointer::horizontal_steps(hdelta),
+        );
+        if horizontal != 0 {
             self.send(MutterCommand::Scroll {
                 axis: AXIS_HORIZONTAL,
-                steps: pointer::horizontal_steps(hdelta),
+                steps: horizontal,
             });
         }
     }
@@ -253,6 +268,8 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
     // Created before the thread: if opening fails below, dropping it ends the thread.
     let injector = MutterInjector {
         queue: Arc::clone(&queue),
+        vertical_remainder: 0,
+        horizontal_remainder: 0,
     };
     let slot = FrameSlot::new();
     let (thread_queue, thread_slot) = (queue, slot.clone());
@@ -276,6 +293,7 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
         .recv_timeout(SETUP_TIMEOUT)
         .context("the GNOME session did not start in time")??;
 
+    let cursor = CursorSlot::new();
     let pipewire = PipeWireCapture::start(
         connect_pipewire(runtime_dir)?,
         PortalStream {
@@ -284,6 +302,7 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
             size: (0, 0),
         },
         slot.clone(),
+        cursor.clone(),
     )?;
     let (width, height) = slot
         .wait_geometry(FORMAT_TIMEOUT)
@@ -291,6 +310,7 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
     Ok((
         WaylandCapture {
             slot,
+            cursor,
             dims: (width, height),
             _pipewire: pipewire,
         },
@@ -498,7 +518,7 @@ async fn start() -> Result<Session> {
     )?;
 
     let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
-    options.insert("cursor-mode", Variant::from(CURSOR_EMBEDDED));
+    options.insert("cursor-mode", Variant::from(CURSOR_METADATA));
     let stream = object_path(
         &call(
             &connection,
@@ -616,6 +636,8 @@ mod tests {
         (
             MutterInjector {
                 queue: Arc::clone(&queue),
+                vertical_remainder: 0,
+                horizontal_remainder: 0,
             },
             queue,
         )
@@ -650,8 +672,8 @@ mod tests {
     #[test]
     fn a_detent_is_one_step_on_its_axis() {
         let (mut injector, queue) = injector();
-        injector.pointer_wheel(1, 0);
-        injector.pointer_wheel(0, -1);
+        injector.pointer_wheel(120, 0);
+        injector.pointer_wheel(0, -120);
         assert_eq!(
             queue.try_pop().unwrap(),
             MutterCommand::Scroll {
@@ -663,6 +685,22 @@ mod tests {
             queue.try_pop().unwrap(),
             MutterCommand::Scroll {
                 axis: AXIS_HORIZONTAL,
+                steps: -1,
+            }
+        );
+        assert!(queue.try_pop().is_none());
+    }
+
+    #[test]
+    fn sub_detent_deltas_accumulate_into_clicks() {
+        let (mut injector, queue) = injector();
+        injector.pointer_wheel(60, 0);
+        assert!(queue.try_pop().is_none());
+        injector.pointer_wheel(60, 0);
+        assert_eq!(
+            queue.try_pop().unwrap(),
+            MutterCommand::Scroll {
+                axis: AXIS_VERTICAL,
                 steps: -1,
             }
         );
