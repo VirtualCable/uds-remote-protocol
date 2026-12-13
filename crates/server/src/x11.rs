@@ -177,6 +177,12 @@ impl X11Capture {
         let deadline = Instant::now() + timeout;
         let mut rects = Vec::new();
         loop {
+            // The deadline is checked on every pass: a busy desktop keeps the
+            // queue non-empty (panel clock, animations) and `poll_for_event`
+            // would never return `None`, starving the capture thread.
+            if Instant::now() >= deadline {
+                break;
+            }
             match self.conn.poll_for_event().context("reading X events")? {
                 Some(Event::DamageNotify(event)) => {
                     let area = event.area;
