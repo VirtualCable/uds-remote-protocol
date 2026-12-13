@@ -4753,8 +4753,8 @@ impl Source {
         }
     }
 
-    /// Cursor updates observed since the last call (DXGI only; the synthetic
-    /// source has no cursor).
+    /// Cursor updates observed since the last call (the synthetic source has
+    /// no cursor).
     fn take_cursor_update(&mut self) -> Option<server::capture::CursorUpdate> {
         match self {
             Self::Synthetic(_) => None,
@@ -4764,7 +4764,7 @@ impl Source {
                 source.take_cursor_update()
             }
             #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
-            Self::Wayland { .. } => None,
+            Self::Wayland { source, .. } => source.take_cursor_update(),
         }
     }
 }

@@ -44,6 +44,19 @@ pub fn horizontal_steps(delta: i16) -> i32 {
     i32::from(delta)
 }
 
+/// One wheel notch in protocol delta units.
+pub const WHEEL_NOTCH: i32 = 120;
+
+/// Turns signed steps (120 per notch) into discrete clicks for APIs such as
+/// the portal's `NotifyPointerAxisDiscrete`, which count clicks, not deltas.
+/// Sub-notch remainders (trackpads) accumulate across calls.
+pub fn discrete_clicks(remainder: &mut i32, steps: i32) -> i32 {
+    let total = *remainder + steps;
+    let clicks = total / WHEEL_NOTCH;
+    *remainder = total % WHEEL_NOTCH;
+    clicks
+}
+
 #[cfg(test)]
 mod tests {
     use super::{evdev_button, horizontal_steps, normalized_to_logical, vertical_steps};
@@ -86,5 +99,16 @@ mod tests {
     fn wheel_right_is_positive_horizontal_steps() {
         assert_eq!(horizontal_steps(1), 1);
         assert_eq!(horizontal_steps(-3), -3);
+    }
+
+    #[test]
+    fn discrete_clicks_accumulate_sub_notch_deltas() {
+        let mut remainder = 0;
+        assert_eq!(super::discrete_clicks(&mut remainder, 120), 1);
+        assert_eq!(super::discrete_clicks(&mut remainder, 60), 0);
+        assert_eq!(super::discrete_clicks(&mut remainder, 60), 1);
+        assert_eq!(super::discrete_clicks(&mut remainder, -150), -1);
+        assert_eq!(super::discrete_clicks(&mut remainder, -150), -1);
+        assert_eq!(remainder, -60);
     }
 }

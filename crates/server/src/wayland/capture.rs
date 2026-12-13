@@ -105,8 +105,6 @@ pub struct CursorSlot {
 
 #[derive(Default)]
 struct CursorSlotState {
-    /// Cursor id of the last published shape; repeats carry nothing new.
-    shape_id: u32,
     /// Last published visibility, for change detection.
     visible: Option<bool>,
     /// Accumulated update not yet taken by the consumer.
@@ -120,14 +118,23 @@ impl CursorSlot {
     }
 
     /// Feeds the cursor metadata of one stream buffer.
+    ///
+    /// Mutter reuses cursor id 1 for every update and attaches the sprite
+    /// bitmap only when it changes, so the id cannot deduplicate shapes and a
+    /// missing bitmap is a position-only update, not a hidden cursor. Id 0
+    /// (or an empty bitmap) is the only "cursor hidden" signal.
     pub fn publish(&self, cursor: &MetaCursor) {
-        if !cursor.is_valid() {
+        if !cursor.is_valid() || cursor.id() == 0 {
+            lock(&self.shared).set_visible(false);
             return;
         }
-        let shape = cursor
-            .bitmap()
-            .and_then(|bitmap| cursor_shape(cursor, bitmap));
-        lock(&self.shared).apply(cursor.id(), shape);
+        match cursor.bitmap() {
+            Some(bitmap) => match cursor_shape(cursor, bitmap) {
+                Some(shape) => lock(&self.shared).apply_shape(shape),
+                None => lock(&self.shared).set_visible(false),
+            },
+            None => lock(&self.shared).set_visible(true),
+        }
     }
 
     /// The accumulated update, when anything changed since the last take.
@@ -138,20 +145,18 @@ impl CursorSlot {
 }
 
 impl CursorSlotState {
-    /// Records one cursor state: a shape means visible, no bitmap means
-    /// hidden; a repeated cursor id carries no new shape.
-    fn apply(&mut self, id: u32, shape: Option<CapturedCursor>) {
-        let visible = shape.is_some();
+    /// Records one visibility change.
+    fn set_visible(&mut self, visible: bool) {
         if self.visible != Some(visible) {
             self.visible = Some(visible);
             self.update.visible = Some(visible);
         }
-        if let Some(shape) = shape
-            && id != self.shape_id
-        {
-            self.shape_id = id;
-            self.update.shape = Some(shape);
-        }
+    }
+
+    /// Records a new sprite bitmap; a bitmap always means the cursor is shown.
+    fn apply_shape(&mut self, shape: CapturedCursor) {
+        self.set_visible(true);
+        self.update.shape = Some(shape);
     }
 }
 
@@ -298,7 +303,11 @@ fn run(
         size => size,
     };
     let format = format_pod(default_size)?;
-    let mut params = [Pod::from_bytes(&format).context("invalid format pod")?];
+    let cursor_meta = cursor_meta_pod()?;
+    let mut params = [
+        Pod::from_bytes(&format).context("invalid format pod")?,
+        Pod::from_bytes(&cursor_meta).context("invalid cursor meta pod")?,
+    ];
     pipewire_stream
         .connect(
             spa::utils::Direction::Input,
@@ -371,6 +380,32 @@ fn format_pod(default_size: (u32, u32)) -> Result<Vec<u8>> {
     serialize_object(object)
 }
 
+/// Asks the producer to tag each buffer with `SPA_META_Cursor`. Mutter only
+/// allocates the cursor meta (position, hotspot, sprite bitmap) when the
+/// consumer requests it; without this param `find_meta::<MetaCursor>` never
+/// finds anything and the cursor shape never reaches the client. The size
+/// mirrors Mutter's own offer: cursor + bitmap structs plus a 384×384 RGBA
+/// sprite.
+fn cursor_meta_pod() -> Result<Vec<u8>> {
+    let size = std::mem::size_of::<spa::sys::spa_meta_cursor>()
+        + std::mem::size_of::<spa::sys::spa_meta_bitmap>()
+        + 384 * 384 * 4;
+    serialize_object(spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_type,
+                spa::pod::Value::Id(spa::utils::Id(spa::sys::SPA_META_Cursor)),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_META_size,
+                spa::pod::Value::Int(i32::try_from(size).unwrap_or(i32::MAX)),
+            ),
+        ],
+    })
+}
+
 /// Buffers param for shared memory of `size` bytes with `stride` bytes per row.
 /// Sizes are required: without them PipeWire hands out zero-sized buffers.
 fn cpu_buffers_pod(stride: i32, size: i32) -> Result<Vec<u8>> {
@@ -436,6 +471,10 @@ fn on_param(stream: &pw::stream::Stream, data: &mut StreamData, id: u32, param: 
     let Some(param) = param else {
         return;
     };
+    if id == spa::param::ParamType::Meta.as_raw() {
+        debug!(param_id = id, "meta param negotiated");
+        return;
+    }
     if id != spa::param::ParamType::Format.as_raw() {
         return;
     }
@@ -621,39 +660,34 @@ mod tests {
     }
 
     #[test]
-    fn cursor_shape_is_reported_once_per_id() {
+    fn every_bitmap_is_a_new_shape() {
         let mut state = super::CursorSlotState::default();
-        state.apply(7, Some(shape(1)));
+        state.apply_shape(shape(1));
         let update = std::mem::take(&mut state.update);
         assert_eq!(update.visible, Some(true));
         assert_eq!(update.shape.map(|s| s.rgba[0]), Some(1));
-        // Same id again: no new shape, and visibility did not flip.
-        state.apply(7, Some(shape(2)));
+        // Mutter reuses the same cursor id, so bitmaps are never deduplicated.
+        state.apply_shape(shape(2));
         let update = std::mem::take(&mut state.update);
         assert_eq!(update.visible, None);
-        assert_eq!(update.shape, None);
-        // A new id carries the new shape, without repeating visibility.
-        state.apply(8, Some(shape(3)));
-        let update = std::mem::take(&mut state.update);
-        assert_eq!(update.visible, None);
-        assert_eq!(update.shape.map(|s| s.rgba[0]), Some(3));
+        assert_eq!(update.shape.map(|s| s.rgba[0]), Some(2));
     }
 
     #[test]
     fn cursor_visibility_flips_are_reported() {
         let mut state = super::CursorSlotState::default();
-        state.apply(7, Some(shape(1)));
+        state.apply_shape(shape(1));
         std::mem::take(&mut state.update);
-        state.apply(0, None);
+        state.set_visible(false);
         let update = std::mem::take(&mut state.update);
         assert_eq!(update.visible, Some(false));
         assert_eq!(update.shape, None);
         // Hidden again: nothing new.
-        state.apply(0, None);
+        state.set_visible(false);
         let update = std::mem::take(&mut state.update);
         assert_eq!(update.visible, None);
-        // Back visible: visibility flips and the shape arrives (new id).
-        state.apply(9, Some(shape(4)));
+        // Back visible: visibility flips and the shape arrives.
+        state.apply_shape(shape(4));
         let update = std::mem::take(&mut state.update);
         assert_eq!(update.visible, Some(true));
         assert_eq!(update.shape.map(|s| s.rgba[0]), Some(4));
@@ -665,7 +699,7 @@ mod tests {
         assert!(slot.take().is_none());
         {
             let mut state = super::lock(&slot.shared);
-            state.apply(7, Some(shape(5)));
+            state.apply_shape(shape(5));
         }
         let update = slot.take().expect("a pending update");
         assert_eq!(update.visible, Some(true));
