@@ -63,7 +63,7 @@ pub struct TicketPayload {
     #[serde(default)]
     pub console_takeover: server_config::TakeoverMode,
     /// Desktop environment the session should run (Linux): `"gnome"`,
-    /// `"kde"`, `"xfce"`, `"mate"`, `"lxde"` or `"auto"`. A value the host
+    /// `"kde"`, `"kde-x11"`, `"xfce"`, `"mate"`, `"lxde"` or `"auto"`. A value the host
     /// cannot serve (unknown name, desktop not installed) falls back to the
     /// service's configured default — never to a payload error — and only if
     /// the default is unavailable too is the session refused
