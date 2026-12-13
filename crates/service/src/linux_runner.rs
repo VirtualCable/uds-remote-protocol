@@ -1266,6 +1266,48 @@ mod gnome_integration_tests {
 }
 
 #[cfg(test)]
+mod desktop_request_tests {
+    use super::{DesktopRequest, parse_desktop_request};
+
+    #[test]
+    fn documented_ticket_desktops_map_to_their_session() {
+        assert!(matches!(
+            parse_desktop_request("gnome"),
+            Some(DesktopRequest::Gnome)
+        ));
+        assert!(matches!(
+            parse_desktop_request("kde"),
+            Some(DesktopRequest::Kde)
+        ));
+        assert!(matches!(
+            parse_desktop_request("kde-x11"),
+            Some(DesktopRequest::X11(Some("startplasma-x11")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("xfce"),
+            Some(DesktopRequest::X11(Some("startxfce4")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("mate"),
+            Some(DesktopRequest::X11(Some("mate-session")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("lxde"),
+            Some(DesktopRequest::X11(Some("startlxde")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("auto"),
+            Some(DesktopRequest::Auto)
+        ));
+    }
+
+    #[test]
+    fn an_unknown_ticket_desktop_is_left_to_the_configured_default() {
+        assert!(parse_desktop_request("noexiste").is_none());
+    }
+}
+
+#[cfg(test)]
 mod handshake_tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
