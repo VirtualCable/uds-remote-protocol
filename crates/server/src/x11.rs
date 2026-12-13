@@ -422,6 +422,16 @@ mod tests {
             .filter(|pixel| pixel[..3] != [0, 0, 0])
             .count();
         println!("x11 first frame: {lit} non-black pixels of {}", frame.data.len() / 4);
+        // Damage must keep flowing after the first frame: draw something on
+        // the display from outside (e.g. `xclock -update 1`) and this second
+        // frame should arrive carrying its rects.
+        let second = capture
+            .next_frame(Duration::from_secs(10))
+            .expect("reading a second frame");
+        match second {
+            Some(f) => println!("x11 second frame: {} dirty rects", f.dirty_rects.len()),
+            None => panic!("no damage event within 10 s of the first frame"),
+        }
         injector.key(true, 0x1E, false);
         injector.key(false, 0x1E, false);
         println!("x11 screen {width}x{height}, first frame ok");
