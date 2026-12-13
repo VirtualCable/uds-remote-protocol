@@ -5,7 +5,7 @@
 
 //! Pointer and wheel translation from protocol units to portal units.
 
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", test))]
 use protocol::PointerButton;
 
 /// Portal vertical steps are positive for scroll down; the protocol wheel is
@@ -13,7 +13,7 @@ use protocol::PointerButton;
 const VERTICAL_SIGN: i32 = -1;
 
 /// evdev `BTN_*` code of a protocol pointer button.
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", test))]
 pub fn evdev_button(button: PointerButton) -> i32 {
     match button {
         PointerButton::Left => 0x110,   // BTN_LEFT

@@ -410,6 +410,12 @@ mod tests {
             .expect("a frame within 10 s");
         assert_eq!((frame.width, frame.height), (width, height));
         assert!(frame.data.chunks_exact(4).all(|pixel| pixel[3] == 0xFF));
+        let lit = frame
+            .data
+            .chunks_exact(4)
+            .filter(|pixel| pixel[..3] != [0, 0, 0])
+            .count();
+        println!("x11 first frame: {lit} non-black pixels of {}", frame.data.len() / 4);
         injector.key(true, 0x1E, false);
         injector.key(false, 0x1E, false);
         println!("x11 screen {width}x{height}, first frame ok");
