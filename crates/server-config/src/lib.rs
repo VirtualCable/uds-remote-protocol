@@ -750,6 +750,10 @@ pub struct StandaloneConfig {
     /// How a takeover evicts the console owner (default logoff kills their
     /// apps and frees the session; disconnect keeps it alive).
     pub console_takeover: TakeoverMode,
+    /// Desktop the standalone session asks for (Linux), in the ticket
+    /// payload's format (`"gnome"`, `"kde"`, `"xfce"`, `"mate"`, `"lxde"`,
+    /// `"auto"`); empty/absent = the runner's configured default.
+    pub desktop: Option<String>,
 }
 
 /// Adaptive-fps tuning overrides (§12.7). Every key is optional; only the
@@ -926,6 +930,7 @@ impl Default for StandaloneConfig {
             console_conflict_reveal_user: false,
             console_conflict_timeout_secs: DEFAULT_CONFLICT_TIMEOUT_SECS,
             console_takeover: TakeoverMode::default(),
+            desktop: None,
         }
     }
 }

@@ -157,10 +157,13 @@ pub fn run() -> Result<()> {
     if !orphans.is_empty() {
         info!(sessions = orphans.len(), "reaped sessions of a previous runner");
     }
-    if runner.desktop == Desktop::Gnome {
+    // Sessions may land on any installed desktop (the ticket can ask for
+    // one), so every servable desktop gets its integration, not only the
+    // configured one.
+    if Path::new(Desktop::Gnome.default_compositor()).exists() {
         ensure_gnome_integration();
     }
-    if runner.desktop == Desktop::Kde {
+    if Path::new(Desktop::Kde.default_compositor()).exists() {
         ensure_kde_integration(&runner);
     }
     accept_loop(runner)
@@ -204,6 +207,109 @@ fn parse_desktop(value: &str) -> Result<Desktop> {
         "x11" => Ok(Desktop::X11),
         other => bail!("unknown desktop {other}; use sway, gnome, kde or x11"),
     }
+}
+
+/// Desktop a ticket asks for (the payload's `desktop` field): the
+/// technology and, for the X family, the exact session to prefer.
+#[derive(Debug, Clone, Copy)]
+enum DesktopRequest {
+    Gnome,
+    Kde,
+    /// X11, preferring this X session program (`None` = any installed one).
+    X11(Option<&'static str>),
+    /// First servable of KDE, GNOME, X11, in that order.
+    Auto,
+}
+
+/// Maps a ticket desktop name to its request. Unknown names are not an
+/// error here: the resolver falls back to the configured default.
+fn parse_desktop_request(value: &str) -> Option<DesktopRequest> {
+    Some(match value {
+        "gnome" => DesktopRequest::Gnome,
+        "kde" => DesktopRequest::Kde,
+        "xfce" => DesktopRequest::X11(Some("startxfce4")),
+        "mate" => DesktopRequest::X11(Some("mate-session")),
+        "lxde" => DesktopRequest::X11(Some("startlxde")),
+        "x11" => DesktopRequest::X11(None),
+        "auto" => DesktopRequest::Auto,
+        _ => return None,
+    })
+}
+
+/// The desktop one connection gets.
+struct SessionDesktop {
+    desktop: Desktop,
+    /// Compositor binary for `desktop`: the configured one when the
+    /// resolution lands on the configured desktop (the lab's `--compositor`
+    /// override keeps working), the desktop's default otherwise.
+    compositor: PathBuf,
+    /// X session the ticket pinned, when it asked for one.
+    preferred_x11: Option<&'static str>,
+}
+
+/// The X session to start: the pinned one when installed, the first
+/// installed of the preference list otherwise.
+fn x11_session(preferred: Option<&str>) -> Option<&'static (&'static str, &'static str)> {
+    fn installed(entry: &(&'static str, &'static str)) -> bool {
+        Path::new("/usr/bin").join(entry.0).exists()
+    }
+    preferred
+        .and_then(|name| X11_SESSIONS.iter().find(|(program, _)| *program == name))
+        .filter(|entry| installed(entry))
+        .or_else(|| X11_SESSIONS.iter().find(|entry| installed(entry)))
+}
+
+/// Whether this host can serve `desktop`: its compositor binary exists and,
+/// for the X family, at least one X session is installed.
+fn desktop_servable(desktop: Desktop, compositor: &Path, preferred_x11: Option<&str>) -> bool {
+    compositor.exists() && (desktop != Desktop::X11 || x11_session(preferred_x11).is_some())
+}
+
+/// Resolves the desktop of one connection: the ticket's choice when this
+/// host can serve it, the configured default otherwise. Only when neither
+/// is servable is the session refused (`SESSION_END_INVALID_DESKTOP`).
+fn resolve_session_desktop(runner: &Runner, ticket: Option<&str>) -> Result<SessionDesktop> {
+    let request = ticket.and_then(|name| {
+        parse_desktop_request(name).or_else(|| {
+            warn!(desktop = name, "ticket asks for an unknown desktop; the configured default applies");
+            None
+        })
+    });
+    let mut candidates: Vec<(Desktop, Option<&'static str>)> = match request {
+        Some(DesktopRequest::Gnome) => vec![(Desktop::Gnome, None)],
+        Some(DesktopRequest::Kde) => vec![(Desktop::Kde, None)],
+        Some(DesktopRequest::X11(program)) => vec![(Desktop::X11, program)],
+        Some(DesktopRequest::Auto) => vec![
+            (Desktop::Kde, None),
+            (Desktop::Gnome, None),
+            (Desktop::X11, None),
+        ],
+        None => Vec::new(),
+    };
+    if !candidates.iter().any(|(desktop, _)| *desktop == runner.desktop) {
+        candidates.push((runner.desktop, None));
+    }
+    for (desktop, preferred_x11) in candidates {
+        let compositor = if desktop == runner.desktop {
+            runner.compositor.clone()
+        } else {
+            PathBuf::from(desktop.default_compositor())
+        };
+        if desktop_servable(desktop, &compositor, preferred_x11) {
+            info!(?desktop, ticket = ticket.unwrap_or("-"), "session desktop resolved");
+            return Ok(SessionDesktop {
+                desktop,
+                compositor,
+                preferred_x11,
+            });
+        }
+        info!(?desktop, "desktop is not servable on this host; trying the next candidate");
+    }
+    bail!(
+        "invalid desktop: {} (and the configured default {:?} is unavailable too)",
+        ticket.unwrap_or("auto"),
+        runner.desktop
+    )
 }
 
 /// Desktop file naming the session agent, installed system-wide. KWin keeps
@@ -431,14 +537,12 @@ const X11_SESSIONS: [(&str, &str); 3] = [
 
 /// Starts the X desktop of the session and points its keymap at the system's,
 /// so the scancodes the client sends mean the same keys they do on a console.
-fn start_x11_desktop(account: &Account, marker: &str) {
+/// `preferred` pins the X session when the ticket asked for one.
+fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
     let user = account.user.as_str();
     let runtime_dir = account.runtime_dir.to_string_lossy().into_owned();
     let display = account.display.to_string_lossy().into_owned();
-    let Some((program, xdg)) = X11_SESSIONS
-        .iter()
-        .find(|(program, _)| Path::new("/usr/bin").join(program).exists())
-    else {
+    let Some(&(program, xdg)) = x11_session(preferred) else {
         warn!(user, "no X desktop session found (startxfce4, mate-session, startlxde); the display stays empty");
         return;
     };
@@ -598,6 +702,21 @@ fn serve_connection(
     let video = grant.video.as_ref();
     let credentials = logon.context("the ticket carries no logon credentials")?;
 
+    let session_desktop = match resolve_session_desktop(&runner, grant.desktop.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            warn!(%peer, error = %format!("{err:#}"), "session refused: no servable desktop");
+            let refusal = protocol::ControlMessage::SessionEnd {
+                reason: protocol::SESSION_END_INVALID_DESKTOP,
+            };
+            if let Ok(encoded) = refusal.encode() {
+                let _ = runtime.block_on(stream.send(protocol::channel::CONTROL, &encoded));
+            }
+            return Err(err);
+        }
+    };
+    let desktop = session_desktop.desktop;
+
     runtime.block_on(
         stream.send(
             protocol::channel::CONTROL,
@@ -607,13 +726,13 @@ fn serve_connection(
             .encode()?,
         ),
     )?;
-    let mut session = login(&runner, &credentials.user, &credentials.password)?;
+    let mut session = login(&runner, &session_desktop, &credentials.user, &credentials.password)?;
     let bus_address = session.bus_address().map(str::to_owned);
     let socket_path = session.socket().to_path_buf();
     let (uid, gid) = session.ids();
     // The X11 socket lives in the shared /tmp/.X11-unix, not in the account's
     // runtime directory, and its display is the socket name with a colon.
-    let runtime_dir = if runner.desktop == Desktop::X11 {
+    let runtime_dir = if desktop == Desktop::X11 {
         PathBuf::from(format!("/run/user/{uid}"))
     } else {
         socket_path
@@ -621,7 +740,7 @@ fn serve_connection(
             .context("the compositor socket has no directory")?
             .to_path_buf()
     };
-    let display = if runner.desktop == Desktop::X11 {
+    let display = if desktop == Desktop::X11 {
         let name = socket_path
             .file_name()
             .context("the compositor socket has no name")?
@@ -643,17 +762,17 @@ fn serve_connection(
     };
     drop(credentials);
     info!(%peer, user = %account.user, "headless session ready");
-    if runner.desktop == Desktop::Gnome
+    if desktop == Desktop::Gnome
         && let Some(bus) = &account.bus_address
     {
         enable_shell_extension(&account.user, bus);
         apply_system_keyboard_layout(&account.user, bus);
     }
-    if runner.desktop == Desktop::Kde {
+    if desktop == Desktop::Kde {
         start_kde_desktop(&account, session.marker());
     }
-    if runner.desktop == Desktop::X11 {
-        start_x11_desktop(&account, session.marker());
+    if desktop == Desktop::X11 {
+        start_x11_desktop(&account, session.marker(), session_desktop.preferred_x11);
     }
 
     runtime.block_on(stream.send(
@@ -714,7 +833,7 @@ fn serve_connection(
     };
 
     let _spool = SessionSpool(account.spool_dir());
-    let mut child = spawn_agent(&runner, &account, &agent, socket.as_raw_fd())?;
+    let mut child = spawn_agent(&runner, desktop, &account, &agent, socket.as_raw_fd())?;
     drop(socket);
     let status = wait_for_agent(&mut child, || session.compositor_exited())
         .context("waiting for the session agent")?;
@@ -897,14 +1016,15 @@ async fn settle_abandoned<P: ConnectionProvider + ?Sized + 'static>(
     }
 }
 
-fn login(runner: &Runner, user: &str, password: &str) -> Result<UserSession> {
+fn login(runner: &Runner, session_desktop: &SessionDesktop, user: &str, password: &str) -> Result<UserSession> {
+    let desktop = session_desktop.desktop;
     let config = runner
         .compositor_config
         .as_ref()
         .map(|path| path.display().to_string());
     // X11 displays are numbered, not named: the first free one becomes both
     // the Xvfb argument and the socket the session waits for.
-    let x11_display = if runner.desktop == Desktop::X11 {
+    let x11_display = if desktop == Desktop::X11 {
         Some(free_x11_display().context("no free X11 display")?)
     } else {
         None
@@ -912,21 +1032,21 @@ fn login(runner: &Runner, user: &str, password: &str) -> Result<UserSession> {
     let x11_name = x11_display.map(|number| format!(":{number}"));
     let socket = match x11_display {
         Some(number) => Some(format!("/tmp/.X11-unix/X{number}")),
-        None => runner.desktop.socket_prefix().map(unique_socket_name),
+        None => desktop.socket_prefix().map(unique_socket_name),
     };
-    let compositor_args = runner.desktop.compositor_args(
+    let compositor_args = desktop.compositor_args(
         config.as_deref(),
         x11_name.as_deref().or(socket.as_deref()),
     );
     UserSession::start(&SessionRequest {
         user,
         password,
-        compositor: &runner.compositor,
+        compositor: &session_desktop.compositor,
         compositor_args: &compositor_args,
-        desktop: runner.desktop,
-        compositor_env: runner.desktop.compositor_env(),
+        desktop,
+        compositor_env: desktop.compositor_env(),
         socket_timeout: LOGIN_TIMEOUT,
-        session_bus: runner.desktop.needs_session_bus(),
+        session_bus: desktop.needs_session_bus(),
         socket_name: socket.as_deref(),
     })
     .with_context(|| format!("starting the session of {user}"))
@@ -934,11 +1054,12 @@ fn login(runner: &Runner, user: &str, password: &str) -> Result<UserSession> {
 
 fn spawn_agent(
     runner: &Runner,
+    desktop: Desktop,
     account: &Account,
     agent: &AgentConfig,
     socket_fd: libc::c_int,
 ) -> Result<Child> {
-    let mut command = agent_command(&runner.server, runner.desktop.agent_source(), account);
+    let mut command = agent_command(&runner.server, desktop.agent_source(), account);
     command.stdin(Stdio::piped());
     let (uid, gid) = (account.uid, account.gid);
     // SAFETY: the closure runs in the forked child before exec and only makes
@@ -967,7 +1088,7 @@ fn agent_command(server: &Path, source: &str, account: &Account) -> Command {
         .env("USER", &account.user)
         .env("LOGNAME", &account.user)
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("RUST_LOG", "info")
+        .env("RUST_LOG", "debug")
         .current_dir(&account.runtime_dir);
     if source == "x11" {
         command.env("DISPLAY", &account.display);

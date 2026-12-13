@@ -62,6 +62,14 @@ pub struct TicketPayload {
     /// How a takeover evicts the console owner.
     #[serde(default)]
     pub console_takeover: server_config::TakeoverMode,
+    /// Desktop environment the session should run (Linux): `"gnome"`,
+    /// `"kde"`, `"xfce"`, `"mate"`, `"lxde"` or `"auto"`. A value the host
+    /// cannot serve (unknown name, desktop not installed) falls back to the
+    /// service's configured default — never to a payload error — and only if
+    /// the default is unavailable too is the session refused
+    /// (`SESSION_END_INVALID_DESKTOP`). `None` = the service decides.
+    #[serde(default)]
+    pub desktop: Option<String>,
 }
 
 fn default_conflict_timeout() -> u64 {
@@ -250,6 +258,12 @@ impl TicketPayload {
             "ticket console_conflict_timeout_secs {} out of range (<= 3600)",
             payload.console_conflict_timeout_secs
         );
+        if let Some(desktop) = &payload.desktop {
+            anyhow::ensure!(
+                desktop.len() <= 64 && desktop.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "ticket desktop {desktop:?} is not a short desktop name"
+            );
+        }
         Ok(payload)
     }
 }
@@ -281,6 +295,9 @@ pub struct SessionGrant {
     pub console_conflict_timeout_secs: u64,
     /// How a takeover evicts the console owner.
     pub console_takeover: server_config::TakeoverMode,
+    /// Desktop environment the ticket asks for (Linux; see
+    /// [`TicketPayload::desktop`]).
+    pub desktop: Option<String>,
     /// Stop-notification ticket (`None` = no stop notification).
     pub notify: Option<String>,
 }
@@ -301,6 +318,7 @@ impl SessionGrant {
             console_conflict_reveal_user: payload.console_conflict_reveal_user,
             console_conflict_timeout_secs: payload.console_conflict_timeout_secs,
             console_takeover: payload.console_takeover,
+            desktop: payload.desktop,
             notify,
         }
     }
@@ -372,6 +390,20 @@ mod tests {
         // null is an error, at any nesting level.
         assert!(TicketPayload::from_json(r#"{"version": 1, "display": null}"#).is_err());
         assert!(TicketPayload::from_json(r#"{"version": 1, "video": {"preset": null}}"#).is_err());
+    }
+
+    #[test]
+    fn payload_desktop_reaches_the_grant() {
+        let payload =
+            TicketPayload::from_json(r#"{"version": 1, "desktop": "kde"}"#).expect("valid payload");
+        let grant = SessionGrant::from_payload(payload, [0x73; 32], None);
+        assert_eq!(grant.desktop.as_deref(), Some("kde"));
+        let payload = TicketPayload::from_json(r#"{"version": 1}"#).expect("valid payload");
+        assert!(SessionGrant::from_payload(payload, [0x73; 32], None).desktop.is_none());
+        // A desktop value is validated for shape, not for meaning: an unknown
+        // name is the runner's fallback case, never a payload error.
+        assert!(TicketPayload::from_json(r#"{"version": 1, "desktop": "gnoem"}"#).is_ok());
+        assert!(TicketPayload::from_json(r#"{"version": 1, "desktop": "kde; rm -rf /"}"#).is_err());
     }
 
     #[test]
