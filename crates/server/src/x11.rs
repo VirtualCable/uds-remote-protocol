@@ -135,7 +135,13 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
         .generate_id()
         .context("cannot allocate a damage object id")?;
     conn.damage_create(damage, root, DAMAGE_LEVEL)
-        .context("cannot subscribe to root damage")?;
+        .context("cannot subscribe to root damage")?
+        .check()
+        .context("subscribing to root damage")?;
+    // Requests sit in the write buffer until a flush; without one the
+    // subscription above never reaches the server and no DamageNotify
+    // event is ever delivered.
+    conn.flush().context("flushing the damage subscription")?;
 
     let shm = (|| {
         let segment = ShmSegment::new(usize::try_from(width * height * 4).ok()?).ok()?;
