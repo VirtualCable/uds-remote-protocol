@@ -430,7 +430,20 @@ mod tests {
             .expect("reading a second frame");
         match second {
             Some(f) => println!("x11 second frame: {} dirty rects", f.dirty_rects.len()),
-            None => panic!("no damage event within 10 s of the first frame"),
+            None => {
+                // Debug: dump whatever events do arrive for 3 s.
+                let end = Instant::now() + Duration::from_secs(3);
+                let mut n = 0u32;
+                while Instant::now() < end {
+                    if let Some(ev) = capture.conn.poll_for_event().expect("poll") {
+                        n += 1;
+                        println!("x11 raw event: {ev:?}");
+                    } else {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                panic!("no damage event within 10 s of the first frame ({n} raw events after)");
+            }
         }
         injector.key(true, 0x1E, false);
         injector.key(false, 0x1E, false);
