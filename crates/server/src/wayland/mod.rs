@@ -57,6 +57,7 @@ pub struct WaylandOptions {
 /// Screen frames read from the portal's PipeWire stream.
 pub struct WaylandCapture {
     slot: FrameSlot,
+    cursor: capture::CursorSlot,
     dims: (u32, u32),
     _pipewire: PipeWireCapture,
 }
@@ -78,7 +79,8 @@ const FORMAT_TIMEOUT: Duration = Duration::from_secs(20);
 pub fn open(options: &WaylandOptions) -> Result<WaylandSession> {
     let (mut start, commands) = portal::open(&options.restore_token_path)?;
     let slot = FrameSlot::new();
-    let pipewire = PipeWireCapture::start(start.remote, start.stream, slot.clone())?;
+    let cursor = capture::CursorSlot::new();
+    let pipewire = PipeWireCapture::start(start.remote, start.stream, slot.clone(), cursor.clone())?;
     let (width, height) = slot
         .wait_geometry(FORMAT_TIMEOUT)
         .context("the screen stream did not negotiate a format within 20 s")?;
@@ -88,6 +90,7 @@ pub fn open(options: &WaylandOptions) -> Result<WaylandSession> {
     Ok(WaylandSession {
         capture: WaylandCapture {
             slot,
+            cursor,
             dims: (width, height),
             _pipewire: pipewire,
         },
@@ -129,6 +132,10 @@ impl FrameSource for WaylandCapture {
             self.dims = (frame.width, frame.height);
         }
         Ok(frame)
+    }
+
+    fn take_cursor_update(&mut self) -> Option<crate::capture::CursorUpdate> {
+        self.cursor.take()
     }
 }
 

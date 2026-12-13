@@ -7,11 +7,14 @@
 //! on a thread and publishes every buffer as a full-frame BGRA image.
 
 use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result};
 use pipewire as pw;
 use pw::{properties::properties, spa};
+use spa::buffer::meta::{MetaBitmap, MetaCursor};
+use spa::param::video::VideoFormat;
 use spa::pod::Pod;
 use tracing::{debug, warn};
 
@@ -19,7 +22,7 @@ use super::frame_slot::FrameSlot;
 use super::pixels::{self, PixelFormat};
 use super::portal::PortalStream;
 use crate::audio_pipewire::PIPEWIRE_INIT;
-use crate::capture::{CapturedFrame, Rect};
+use crate::capture::{CapturedCursor, CapturedFrame, CursorUpdate, Rect};
 
 const FALLBACK_SIZE: (u32, u32) = (1920, 1080);
 const MAX_SIZE: u32 = 16384;
@@ -33,15 +36,20 @@ pub struct PipeWireCapture {
 impl PipeWireCapture {
     /// Connects over the portal's PipeWire remote and publishes frames to `slot`.
     /// The slot is closed when the stream ends for any reason.
-    pub fn start(remote: OwnedFd, stream: PortalStream, slot: FrameSlot) -> Result<Self> {
-        Self::spawn(CoreSetup::RemoteFd(remote), stream, slot)
+    pub fn start(
+        remote: OwnedFd,
+        stream: PortalStream,
+        slot: FrameSlot,
+        cursor: CursorSlot,
+    ) -> Result<Self> {
+        Self::spawn(CoreSetup::RemoteFd(remote), stream, slot, cursor)
     }
 
     /// Connects to the user's PipeWire daemon and consumes `node_id` from it.
     /// The compositor streams that announce their node directly (KWin's
     /// zkde_screencast) need no portal remote; the daemon socket the
     /// `XDG_RUNTIME_DIR` points at is enough.
-    pub fn start_daemon(node_id: u32, slot: FrameSlot) -> Result<Self> {
+    pub fn start_daemon(node_id: u32, slot: FrameSlot, cursor: CursorSlot) -> Result<Self> {
         Self::spawn(
             CoreSetup::Daemon,
             PortalStream {
@@ -50,16 +58,22 @@ impl PipeWireCapture {
                 size: (0, 0),
             },
             slot,
+            cursor,
         )
     }
 
-    fn spawn(setup: CoreSetup, stream: PortalStream, slot: FrameSlot) -> Result<Self> {
+    fn spawn(
+        setup: CoreSetup,
+        stream: PortalStream,
+        slot: FrameSlot,
+        cursor: CursorSlot,
+    ) -> Result<Self> {
         PIPEWIRE_INIT.call_once(pw::init);
         let (quit, quit_rx) = pw::channel::channel();
         let thread = thread::Builder::new()
             .name("udsrp-pipewire".to_owned())
             .spawn(move || {
-                if let Err(e) = run(setup, stream, &slot, quit_rx) {
+                if let Err(e) = run(setup, stream, &slot, &cursor, quit_rx) {
                     warn!(error = %e, "PipeWire screen capture stopped");
                 }
                 slot.close();
@@ -81,9 +95,120 @@ impl Drop for PipeWireCapture {
     }
 }
 
+/// Cursor metadata handoff between the PipeWire thread and the session loop.
+/// Only streams negotiated with a metadata cursor mode (mutter's
+/// `cursor-mode=2`) ever publish; every other producer leaves it empty.
+#[derive(Clone, Default)]
+pub struct CursorSlot {
+    shared: Arc<Mutex<CursorSlotState>>,
+}
+
+#[derive(Default)]
+struct CursorSlotState {
+    /// Cursor id of the last published shape; repeats carry nothing new.
+    shape_id: u32,
+    /// Last published visibility, for change detection.
+    visible: Option<bool>,
+    /// Accumulated update not yet taken by the consumer.
+    update: CursorUpdate,
+}
+
+impl CursorSlot {
+    /// An empty slot whose producer is still running.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds the cursor metadata of one stream buffer.
+    pub fn publish(&self, cursor: &MetaCursor) {
+        if !cursor.is_valid() {
+            return;
+        }
+        let shape = cursor
+            .bitmap()
+            .and_then(|bitmap| cursor_shape(cursor, bitmap));
+        lock(&self.shared).apply(cursor.id(), shape);
+    }
+
+    /// The accumulated update, when anything changed since the last take.
+    pub fn take(&self) -> Option<CursorUpdate> {
+        let update = std::mem::take(&mut lock(&self.shared).update);
+        (update.visible.is_some() || update.shape.is_some()).then_some(update)
+    }
+}
+
+impl CursorSlotState {
+    /// Records one cursor state: a shape means visible, no bitmap means
+    /// hidden; a repeated cursor id carries no new shape.
+    fn apply(&mut self, id: u32, shape: Option<CapturedCursor>) {
+        let visible = shape.is_some();
+        if self.visible != Some(visible) {
+            self.visible = Some(visible);
+            self.update.visible = Some(visible);
+        }
+        if let Some(shape) = shape
+            && id != self.shape_id
+        {
+            self.shape_id = id;
+            self.update.shape = Some(shape);
+        }
+    }
+}
+
+fn lock(state: &Mutex<CursorSlotState>) -> MutexGuard<'_, CursorSlotState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Largest cursor shape accepted; a metadata glitch must never allocate more.
+const MAX_CURSOR_DIM: u32 = 256;
+
+/// Converts the bitmap of one cursor metadata to a wire cursor shape
+/// (tightly packed RGBA8). `None` for empty, oversized, or unsupported
+/// bitmaps.
+fn cursor_shape(cursor: &MetaCursor, bitmap: &MetaBitmap) -> Option<CapturedCursor> {
+    let size = bitmap.size();
+    let (width, height) = (size.width, size.height);
+    if width == 0 || height == 0 || width > MAX_CURSOR_DIM || height > MAX_CURSOR_DIM {
+        return None;
+    }
+    let stride = usize::try_from(bitmap.stride()).ok()?;
+    let data = bitmap.bitmap_data()?;
+    let row = usize::try_from(width).ok()? * 4;
+    if stride < row || data.len() < stride * usize::try_from(height - 1).ok()? + row {
+        return None;
+    }
+    let format = bitmap.format();
+    let swap_rb = matches!(format, VideoFormat::BGRA | VideoFormat::BGRx);
+    let opaque = matches!(format, VideoFormat::BGRx | VideoFormat::RGBx);
+    if !swap_rb && !opaque && format != VideoFormat::RGBA {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(row * usize::try_from(height).ok()?);
+    for y in 0..usize::try_from(height).ok()? {
+        for pixel in data[y * stride..y * stride + row].as_chunks::<4>().0 {
+            let (c0, c2) = if swap_rb {
+                (pixel[2], pixel[0])
+            } else {
+                (pixel[0], pixel[2])
+            };
+            rgba.extend_from_slice(&[c0, pixel[1], c2, if opaque { 0xFF } else { pixel[3] }]);
+        }
+    }
+    let hotspot = cursor.hotspot();
+    Some(CapturedCursor {
+        width: u16::try_from(width).ok()?,
+        height: u16::try_from(height).ok()?,
+        hot_x: u16::try_from(hotspot.x.clamp(0, i32::try_from(width).ok()?)).ok()?,
+        hot_y: u16::try_from(hotspot.y.clamp(0, i32::try_from(height).ok()?)).ok()?,
+        rgba,
+        xor_mask: Vec::new(),
+    })
+}
+
 struct StreamData {
     format: spa::param::video::VideoInfoRaw,
     slot: FrameSlot,
+    cursor: CursorSlot,
     warned_dma_buf: bool,
 }
 
@@ -98,6 +223,7 @@ fn run(
     setup: CoreSetup,
     stream: PortalStream,
     slot: &FrameSlot,
+    cursor: &CursorSlot,
     quit: pw::channel::Receiver<()>,
 ) -> Result<()> {
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("PipeWire main loop")?;
@@ -133,6 +259,7 @@ fn run(
     let data = StreamData {
         format: spa::param::video::VideoInfoRaw::default(),
         slot: slot.clone(),
+        cursor: cursor.clone(),
         warned_dma_buf: false,
     };
     let stream_quit = mainloop.clone();
@@ -340,6 +467,11 @@ fn on_buffer(stream: &pw::stream::Stream, data: &mut StreamData) {
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
+    // The cursor metadata rides on every buffer, including the cursor-only
+    // frames whose CORRUPTED empty chunk is skipped below — read it first.
+    if let Some(cursor) = buffer.find_meta::<MetaCursor>() {
+        data.cursor.publish(cursor);
+    }
     let size = data.format.size();
     let (width, height) = (size.width, size.height);
     if width == 0 || height == 0 {
@@ -453,8 +585,13 @@ mod tests {
             serial: None,
             size: (0, 0),
         };
-        let capture = PipeWireCapture::start(OwnedFd::from(socket), stream, slot.clone())
-            .expect("cannot start the consumer");
+        let capture = PipeWireCapture::start(
+            OwnedFd::from(socket),
+            stream,
+            slot.clone(),
+            super::CursorSlot::new(),
+        )
+        .expect("cannot start the consumer");
 
         let frame = slot
             .take(Duration::from_secs(10))
@@ -470,5 +607,68 @@ mod tests {
             "BGRx sources must come out with opaque alpha"
         );
         drop(capture);
+    }
+
+    fn shape(tag: u8) -> crate::capture::CapturedCursor {
+        crate::capture::CapturedCursor {
+            width: 1,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            rgba: vec![tag; 4],
+            xor_mask: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cursor_shape_is_reported_once_per_id() {
+        let mut state = super::CursorSlotState::default();
+        state.apply(7, Some(shape(1)));
+        let update = std::mem::take(&mut state.update);
+        assert_eq!(update.visible, Some(true));
+        assert_eq!(update.shape.map(|s| s.rgba[0]), Some(1));
+        // Same id again: no new shape, and visibility did not flip.
+        state.apply(7, Some(shape(2)));
+        let update = std::mem::take(&mut state.update);
+        assert_eq!(update.visible, None);
+        assert_eq!(update.shape, None);
+        // A new id carries the new shape, without repeating visibility.
+        state.apply(8, Some(shape(3)));
+        let update = std::mem::take(&mut state.update);
+        assert_eq!(update.visible, None);
+        assert_eq!(update.shape.map(|s| s.rgba[0]), Some(3));
+    }
+
+    #[test]
+    fn cursor_visibility_flips_are_reported() {
+        let mut state = super::CursorSlotState::default();
+        state.apply(7, Some(shape(1)));
+        std::mem::take(&mut state.update);
+        state.apply(0, None);
+        let update = std::mem::take(&mut state.update);
+        assert_eq!(update.visible, Some(false));
+        assert_eq!(update.shape, None);
+        // Hidden again: nothing new.
+        state.apply(0, None);
+        let update = std::mem::take(&mut state.update);
+        assert_eq!(update.visible, None);
+        // Back visible: visibility flips and the shape arrives (new id).
+        state.apply(9, Some(shape(4)));
+        let update = std::mem::take(&mut state.update);
+        assert_eq!(update.visible, Some(true));
+        assert_eq!(update.shape.map(|s| s.rgba[0]), Some(4));
+    }
+
+    #[test]
+    fn cursor_slot_take_drains_the_accumulated_update() {
+        let slot = super::CursorSlot::new();
+        assert!(slot.take().is_none());
+        {
+            let mut state = super::lock(&slot.shared);
+            state.apply(7, Some(shape(5)));
+        }
+        let update = slot.take().expect("a pending update");
+        assert_eq!(update.visible, Some(true));
+        assert!(slot.take().is_none());
     }
 }

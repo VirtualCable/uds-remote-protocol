@@ -37,6 +37,7 @@ use super::frame_slot::FrameSlot;
 use super::keymap;
 use super::pointer;
 use super::portal::PortalStream;
+use super::capture::CursorSlot;
 use super::{FORMAT_TIMEOUT, WaylandCapture};
 use crate::input::InputInjector;
 
@@ -48,8 +49,11 @@ const REMOTE_DESKTOP: &str = "org.gnome.Mutter.RemoteDesktop";
 const REMOTE_DESKTOP_PATH: &str = "/org/gnome/Mutter/RemoteDesktop";
 const REMOTE_DESKTOP_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-/// `cursor-mode` 1 draws the pointer into the frames, as the portal path does.
-const CURSOR_EMBEDDED: u32 = 1;
+/// `cursor-mode` 2 keeps the pointer out of the frames and reports it as
+/// PipeWire cursor metadata instead (position, hotspot and bitmap), which
+/// the cursor channel forwards to the client. Mode 1 would draw it into
+/// the frames: the user then sees a lagging second pointer chasing theirs.
+const CURSOR_METADATA: u32 = 2;
 /// Axes of `NotifyPointerAxisDiscrete`, as in the portal's RemoteDesktop spec.
 const AXIS_VERTICAL: u32 = 0;
 const AXIS_HORIZONTAL: u32 = 1;
@@ -276,6 +280,7 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
         .recv_timeout(SETUP_TIMEOUT)
         .context("the GNOME session did not start in time")??;
 
+    let cursor = CursorSlot::new();
     let pipewire = PipeWireCapture::start(
         connect_pipewire(runtime_dir)?,
         PortalStream {
@@ -284,6 +289,7 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
             size: (0, 0),
         },
         slot.clone(),
+        cursor.clone(),
     )?;
     let (width, height) = slot
         .wait_geometry(FORMAT_TIMEOUT)
@@ -291,6 +297,7 @@ pub fn open(runtime_dir: &Path) -> Result<(WaylandCapture, MutterInjector)> {
     Ok((
         WaylandCapture {
             slot,
+            cursor,
             dims: (width, height),
             _pipewire: pipewire,
         },
@@ -498,7 +505,7 @@ async fn start() -> Result<Session> {
     )?;
 
     let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
-    options.insert("cursor-mode", Variant::from(CURSOR_EMBEDDED));
+    options.insert("cursor-mode", Variant::from(CURSOR_METADATA));
     let stream = object_path(
         &call(
             &connection,

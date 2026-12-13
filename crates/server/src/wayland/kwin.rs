@@ -251,7 +251,8 @@ pub fn open(_runtime_dir: &Path) -> Result<(KwinCapture, KwinInjector)> {
     let node_id = state.node.expect("checked above");
 
     let slot = FrameSlot::new();
-    let pipewire = PipeWireCapture::start_daemon(node_id, slot.clone())?;
+    let cursor = crate::wayland::capture::CursorSlot::new();
+    let pipewire = PipeWireCapture::start_daemon(node_id, slot.clone(), cursor.clone())?;
     let (width, height) = slot
         .wait_geometry(FORMAT_TIMEOUT)
         .context("the KWin screen stream did not negotiate a format")?;
@@ -274,6 +275,7 @@ pub fn open(_runtime_dir: &Path) -> Result<(KwinCapture, KwinInjector)> {
     let capture = KwinCapture {
         capture: WaylandCapture {
             slot: slot.clone(),
+            cursor,
             dims: (width, height),
             _pipewire: pipewire,
         },
