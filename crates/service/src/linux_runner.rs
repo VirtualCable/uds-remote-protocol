@@ -535,7 +535,10 @@ fn start_kde_desktop(account: &Account, marker: &str) {
     ];
     for program in ["plasmashell", "kded6"] {
         match spawn_as_user(user, &env, program, &[]) {
-            Ok(_child) => info!(user, program, "KDE session component started"),
+            Ok(child) => {
+                reap_when_done(child);
+                info!(user, program, "KDE session component started");
+            }
             Err(err) => warn!(user, program, error = %format!("{err:#}"), "cannot start the KDE session component"),
         }
     }
@@ -576,7 +579,10 @@ fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
         (SESSION_MARKER, marker),
     ];
     match spawn_as_user(user, &env, program, &[]) {
-        Ok(_child) => info!(user, program, "X desktop session started"),
+        Ok(child) => {
+            reap_when_done(child);
+            info!(user, program, "X desktop session started");
+        }
         Err(err) => {
             warn!(user, program, error = %format!("{err:#}"), "cannot start the X desktop session");
             return;
@@ -603,6 +609,15 @@ fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
             warn!(user, error = %format!("{err:#}"), "cannot apply the system keyboard layout");
         }
     }
+}
+
+/// Session components outlive the call that starts them and end with the
+/// session (logout or the session reaper). The runner outlives every session,
+/// so each one left unreaped stays behind as a zombie.
+fn reap_when_done(mut child: Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// The quoted entries of a GVariant string array (`['a@b', 'c']`, `@as []`).
@@ -1590,6 +1605,27 @@ mod granted_session_tests {
             Some("stop-ticket"),
             "stop keeps its ticket"
         );
+    }
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::reap_when_done;
+
+    #[test]
+    fn a_finished_session_component_leaves_no_zombie() {
+        let child = Command::new("true").spawn().expect("spawn");
+        let proc_entry = format!("/proc/{}", child.id());
+        reap_when_done(child);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Path::new(&proc_entry).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!Path::new(&proc_entry).exists());
     }
 }
 
