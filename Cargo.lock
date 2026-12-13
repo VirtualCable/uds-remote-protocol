@@ -4018,6 +4018,7 @@ dependencies = [
  "vcam",
  "wayland-client 0.31.15",
  "wayland-protocols-misc",
+ "wayland-protocols-plasma",
  "wayland-protocols-wlr",
  "webp",
  "windows",

@@ -26,6 +26,8 @@ pub mod headless;
 mod input;
 pub mod keymap;
 #[cfg(feature = "wayland-headless")]
+pub mod kwin;
+#[cfg(feature = "wayland-headless")]
 pub mod login;
 pub mod mutter;
 mod pixels;

@@ -2235,6 +2235,10 @@ async fn open_wayland(args: &Args) -> Result<WaylandParts> {
     if args.source == "mutter" {
         return open_mutter().await;
     }
+    #[cfg(feature = "wayland-headless")]
+    if args.source == "kwin" {
+        return open_kwin().await;
+    }
     if args.source != "wayland" {
         return Ok((None, None));
     }
@@ -2278,6 +2282,21 @@ async fn open_mutter() -> Result<WaylandParts> {
     })
     .await
     .context("the GNOME session task stopped")??;
+    let capture: WaylandCapturePart = Box::new(capture);
+    let injector: Box<dyn server::input::InputInjector> = Box::new(injector);
+    Ok((Some(capture), Some(injector)))
+}
+
+/// Opens the headless KWin session the runner started for this user, through
+/// its zkde_screencast stream and org_kde_kwin_fake_input device.
+#[cfg(all(target_os = "linux", feature = "wayland-headless"))]
+async fn open_kwin() -> Result<WaylandParts> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let (capture, injector) = tokio::task::spawn_blocking(move || {
+        server::wayland::kwin::open(std::path::Path::new(&runtime_dir))
+    })
+    .await
+    .context("the KWin session task stopped")??;
     let capture: WaylandCapturePart = Box::new(capture);
     let injector: Box<dyn server::input::InputInjector> = Box::new(injector);
     Ok((Some(capture), Some(injector)))
@@ -4647,7 +4666,7 @@ impl Source {
                 Ok(Self::Dxgi { source, last: None })
             }
             #[cfg(all(target_os = "linux", feature = "wayland"))]
-            "wayland" | "wayland-headless" | "mutter" => match wayland {
+            "wayland" | "wayland-headless" | "mutter" | "kwin" => match wayland {
                 Some(source) => Ok(Self::Wayland { source, last: None }),
                 None => bail!(
                     "the Wayland portal session is not open; a restarted capture needs a new one"

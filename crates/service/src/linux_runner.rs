@@ -30,8 +30,8 @@ use anyhow::{Context, Result, bail};
 use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
 use server::wayland::keymap;
 use server::wayland::login::{
-    DBUS_SHADOW_DIR, Desktop, SessionRequest, UserSession, end_orphaned_sessions, run_as_user,
-    unique_socket_name,
+    DBUS_SHADOW_DIR, Desktop, SESSION_MARKER, SessionRequest, UserSession, end_orphaned_sessions,
+    run_as_user, spawn_as_user, unique_socket_name,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -160,6 +160,9 @@ pub fn run() -> Result<()> {
     if runner.desktop == Desktop::Gnome {
         ensure_gnome_integration();
     }
+    if runner.desktop == Desktop::Kde {
+        ensure_kde_integration(&runner);
+    }
     accept_loop(runner)
 }
 
@@ -183,12 +186,12 @@ fn parse_args() -> Result<Options> {
             "--compositor-config" => options.compositor_config = Some(PathBuf::from(value)),
             "--server" => options.server = PathBuf::from(value),
             other => bail!(
-                "unknown argument {other}; usage: udsrp-service [--desktop sway|gnome] [--compositor PATH] [--compositor-config PATH] [--server PATH]"
+                "unknown argument {other}; usage: udsrp-service [--desktop sway|gnome|kde] [--compositor PATH] [--compositor-config PATH] [--server PATH]"
             ),
         }
     }
-    if options.desktop == Desktop::Gnome && options.compositor_config.is_some() {
-        bail!("--compositor-config configures sway; GNOME Shell takes no config file");
+    if options.desktop != Desktop::Sway && options.compositor_config.is_some() {
+        bail!("--compositor-config configures sway; the other desktops take no config file");
     }
     Ok(options)
 }
@@ -197,8 +200,35 @@ fn parse_desktop(value: &str) -> Result<Desktop> {
     match value {
         "sway" => Ok(Desktop::Sway),
         "gnome" => Ok(Desktop::Gnome),
-        other => bail!("unknown desktop {other}; use sway or gnome"),
+        "kde" => Ok(Desktop::Kde),
+        other => bail!("unknown desktop {other}; use sway, gnome or kde"),
     }
+}
+
+/// Desktop file naming the session agent, installed system-wide. KWin keeps
+/// its screencast and fake-input interfaces private unless the connecting
+/// binary (found through /proc/<pid>/exe) is the `Exec` of a desktop file
+/// listing them in `X-KDE-Wayland-Interfaces`. OS packages ship this file;
+/// the runner deploys it as well so a bare build works, with `Exec` pointing
+/// at the agent binary it will actually spawn.
+const AGENT_DESKTOP_FILE: &str = "/usr/share/applications/uds-rp-agent.desktop";
+const AGENT_DESKTOP_INTERFACES: &str = "org_kde_kwin_fake_input,zkde_screencast_unstable_v1";
+
+/// Deploys the system-wide KDE integration file: the desktop entry that
+/// authorizes the session agent for KWin's private interfaces. Best-effort:
+/// the runner must not fail over it, a session without it only gets no
+/// screen and no input.
+fn ensure_kde_integration(runner: &Runner) {
+    let exec = runner
+        .server
+        .canonicalize()
+        .unwrap_or_else(|_| runner.server.clone());
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName=UDS Remote Protocol session agent\nNoDisplay=true\nExec={}\nX-KDE-Wayland-Interfaces={}\n",
+        exec.display(),
+        AGENT_DESKTOP_INTERFACES,
+    );
+    write_if_stale(Path::new(AGENT_DESKTOP_FILE), &content);
 }
 
 /// Deploys the system-wide GNOME integration files: the shell extension that
@@ -338,6 +368,55 @@ fn apply_system_keyboard_layout(user: &str, bus_address: &str) {
         }
         Err(err) => {
             warn!(user, error = %format!("{err:#}"), "cannot set the session keyboard layout");
+        }
+    }
+}
+
+/// Desktop environment of a KWin session: KWin is only the compositor, so the
+/// shell (plasmashell) and the session services (kded6) are spawned here,
+/// inside the session — its Wayland socket, its private bus and the session
+/// tag, so the session reaper takes them down with the compositor. The sycoca
+/// refresh comes first: KWin authorizes the agent through the desktop file
+/// the runner deploys, and a stale sycoca would hide it.
+fn start_kde_desktop(account: &Account, marker: &str) {
+    let user = account.user.as_str();
+    let runtime_dir = account.runtime_dir.to_string_lossy().into_owned();
+    let display = account.display.to_string_lossy().into_owned();
+    let sycoca_env = [
+        ("XDG_RUNTIME_DIR", runtime_dir.as_str()),
+        ("XDG_MENU_PREFIX", "plasma-"),
+    ];
+    match run_as_user(user, &sycoca_env, "kbuildsycoca6", &["--noincremental"]) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot refresh the session sycoca");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot refresh the session sycoca");
+        }
+    }
+    let Some(bus) = account.bus_address.as_deref() else {
+        warn!(user, "KDE session has no private bus; the shell is not started");
+        return;
+    };
+    let env = [
+        ("XDG_RUNTIME_DIR", runtime_dir.as_str()),
+        ("WAYLAND_DISPLAY", display.as_str()),
+        ("DBUS_SESSION_BUS_ADDRESS", bus),
+        ("XDG_CURRENT_DESKTOP", "KDE"),
+        ("XDG_SESSION_DESKTOP", "KDE"),
+        ("XDG_SESSION_TYPE", "wayland"),
+        ("XDG_MENU_PREFIX", "plasma-"),
+        ("QT_QPA_PLATFORM", "wayland"),
+        ("KDE_SESSION_VERSION", "6"),
+        ("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+        ("LANG", "C.UTF-8"),
+        (SESSION_MARKER, marker),
+    ];
+    for program in ["plasmashell", "kded6"] {
+        match spawn_as_user(user, &env, program, &[]) {
+            Ok(_child) => info!(user, program, "KDE session component started"),
+            Err(err) => warn!(user, program, error = %format!("{err:#}"), "cannot start the KDE session component"),
         }
     }
 }
@@ -489,6 +568,9 @@ fn serve_connection(
     {
         enable_shell_extension(&account.user, bus);
         apply_system_keyboard_layout(&account.user, bus);
+    }
+    if runner.desktop == Desktop::Kde {
+        start_kde_desktop(&account, session.marker());
     }
 
     runtime.block_on(stream.send(

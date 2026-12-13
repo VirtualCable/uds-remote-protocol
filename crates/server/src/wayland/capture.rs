@@ -36,12 +36,32 @@ impl PipeWireCapture {
     /// Connects over the portal's PipeWire remote and publishes frames to `slot`.
     /// The slot is closed when the stream ends for any reason.
     pub fn start(remote: OwnedFd, stream: PortalStream, slot: FrameSlot) -> Result<Self> {
+        Self::spawn(CoreSetup::RemoteFd(remote), stream, slot)
+    }
+
+    /// Connects to the user's PipeWire daemon and consumes `node_id` from it.
+    /// The compositor streams that announce their node directly (KWin's
+    /// zkde_screencast) need no portal remote; the daemon socket the
+    /// `XDG_RUNTIME_DIR` points at is enough.
+    pub fn start_daemon(node_id: u32, slot: FrameSlot) -> Result<Self> {
+        Self::spawn(
+            CoreSetup::Daemon,
+            PortalStream {
+                node_id,
+                serial: None,
+                size: (0, 0),
+            },
+            slot,
+        )
+    }
+
+    fn spawn(setup: CoreSetup, stream: PortalStream, slot: FrameSlot) -> Result<Self> {
         PIPEWIRE_INIT.call_once(pw::init);
         let (quit, quit_rx) = pw::channel::channel();
         let thread = thread::Builder::new()
             .name("udsrp-pipewire".to_owned())
             .spawn(move || {
-                if let Err(e) = run(remote, stream, &slot, quit_rx) {
+                if let Err(e) = run(setup, stream, &slot, quit_rx) {
                     warn!(error = %e, "PipeWire screen capture stopped");
                 }
                 slot.close();
@@ -69,17 +89,29 @@ struct StreamData {
     warned_dma_buf: bool,
 }
 
+/// How the PipeWire core is reached: over the portal's remote, or over the
+/// user's own daemon socket.
+enum CoreSetup {
+    RemoteFd(OwnedFd),
+    Daemon,
+}
+
 fn run(
-    remote: OwnedFd,
+    setup: CoreSetup,
     stream: PortalStream,
     slot: &FrameSlot,
     quit: pw::channel::Receiver<()>,
 ) -> Result<()> {
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("PipeWire main loop")?;
     let context = pw::context::ContextRc::new(&mainloop, None).context("PipeWire context")?;
-    let core = context
-        .connect_fd_rc(remote, None)
-        .context("cannot connect to the portal's PipeWire remote")?;
+    let core = match setup {
+        CoreSetup::RemoteFd(remote) => context
+            .connect_fd_rc(remote, None)
+            .context("cannot connect to the portal's PipeWire remote")?,
+        CoreSetup::Daemon => context
+            .connect_rc(None)
+            .context("cannot connect to the user's PipeWire daemon")?,
+    };
     let _quit_watch = quit.attach(mainloop.loop_(), {
         let mainloop = mainloop.clone();
         move |()| mainloop.quit()

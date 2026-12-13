@@ -35,7 +35,10 @@ const PAM_SERVICE: &str = "login";
 const COMPOSITOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Environment variable that tags every process of one session.
-const SESSION_MARKER: &str = "UDSRP_SESSION";
+/// Environment variable tagging every process of a session, so the runner can
+/// find (and reap) them later. Read by [`session_processes`]; exported for the
+/// runner, which tags the session processes it spawns itself.
+pub const SESSION_MARKER: &str = "UDSRP_SESSION";
 
 /// Minimal libpam binding: the handful of calls a login needs. Declared here
 /// instead of generated, so the build needs neither bindgen nor libclang.
@@ -112,6 +115,9 @@ pub enum Desktop {
     /// GNOME Shell on its own socket and session bus, read through its
     /// ScreenCast and RemoteDesktop services.
     Gnome,
+    /// Headless KWin (virtual backend) with a Plasma shell, read through its
+    /// zkde_screencast stream, driven through org_kde_kwin_fake_input.
+    Kde,
 }
 
 /// Environment of a headless sway session.
@@ -131,6 +137,24 @@ const GNOME_ENV: [(&str, &str); 5] = [
     ("XDG_SESSION_TYPE", "wayland"),
     ("GDK_BACKEND", "wayland"),
     ("XDG_MENU_PREFIX", "gnome-"),
+];
+/// Prefix of the name of the socket KWin listens on. Each session adds its own
+/// marker, so no two sessions share a name.
+const KWIN_SOCKET_PREFIX: &str = "kwin-urp";
+/// Environment of a headless KWin session. `XDG_MENU_PREFIX` is not cosmetic:
+/// without it KService hides every application, KWin finds no desktop file for
+/// the session agent and keeps its screencast/fake-input interfaces private.
+/// `KWIN_COMPOSE` selects QPainter: a headless session usually has no GPU node.
+/// `XDG_DATA_DIRS` is not here: it is built from the PAM value by
+/// `merged_data_dirs`.
+const KDE_ENV: [(&str, &str); 7] = [
+    ("XDG_CURRENT_DESKTOP", "KDE"),
+    ("XDG_SESSION_DESKTOP", "KDE"),
+    ("XDG_SESSION_TYPE", "wayland"),
+    ("XDG_MENU_PREFIX", "plasma-"),
+    ("QT_QPA_PLATFORM", "wayland"),
+    ("KDE_SESSION_VERSION", "6"),
+    ("KWIN_COMPOSE", "O2"),
 ];
 /// Freedesktop data dirs of a session when PAM sets none.
 const DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
@@ -172,6 +196,7 @@ impl Desktop {
         match self {
             Self::Sway => "/usr/bin/sway",
             Self::Gnome => "/usr/bin/gnome-shell",
+            Self::Kde => "/usr/bin/kwin_wayland",
         }
     }
 
@@ -181,12 +206,13 @@ impl Desktop {
         match self {
             Self::Sway => "wayland-headless",
             Self::Gnome => "mutter",
+            Self::Kde => "kwin",
         }
     }
 
     /// Arguments for the compositor. Sway reads its config file when one is
-    /// given. GNOME Shell listens on `socket`, a name the caller makes unique with
-    /// [`unique_socket_name`].
+    /// given. GNOME Shell and KWin listen on `socket`, a name the caller makes
+    /// unique with [`unique_socket_name`].
     #[must_use]
     pub fn compositor_args<'a>(
         self,
@@ -202,6 +228,7 @@ impl Desktop {
                 "--wayland-display",
                 socket.unwrap_or(GNOME_SOCKET_PREFIX),
             ],
+            (Self::Kde, _) => vec!["--virtual", "-s", socket.unwrap_or(KWIN_SOCKET_PREFIX)],
         }
     }
 
@@ -211,14 +238,15 @@ impl Desktop {
         match self {
             Self::Sway => &WLROOTS_ENV,
             Self::Gnome => &GNOME_ENV,
+            Self::Kde => &KDE_ENV,
         }
     }
 
-    /// Whether the session gets a private session bus. GNOME Shell and its
-    /// services talk over it, and the agent reaches them through it.
+    /// Whether the session gets a private session bus. GNOME Shell, KWin and
+    /// their services talk over it, and the agent reaches them through it.
     #[must_use]
     pub fn needs_session_bus(self) -> bool {
-        matches!(self, Self::Gnome)
+        matches!(self, Self::Gnome | Self::Kde)
     }
 
     /// Prefix of the compositor's socket name, for a desktop that listens on a
@@ -229,6 +257,7 @@ impl Desktop {
         match self {
             Self::Sway => None,
             Self::Gnome => Some(GNOME_SOCKET_PREFIX),
+            Self::Kde => Some(KWIN_SOCKET_PREFIX),
         }
     }
 }
@@ -281,6 +310,7 @@ pub struct UserSession {
 impl UserSession {
     /// Authenticates, opens the session and starts the compositor as the user.
     /// Returns once the compositor has created its Wayland socket.
+    #[allow(clippy::too_many_lines)] // one arm per desktop environment grew it past the limit
     pub fn start(request: &SessionRequest<'_>) -> Result<Self> {
         let mut pam = PamLogin::start(request.user, request.password)?;
         pam.authenticate()?;
@@ -315,7 +345,7 @@ impl UserSession {
             (None, None)
         };
 
-        let data_dirs = (request.desktop == Desktop::Gnome).then(|| {
+        let data_dirs = matches!(request.desktop, Desktop::Gnome | Desktop::Kde).then(|| {
             merged_data_dirs(
                 pam_env
                     .iter()
@@ -414,6 +444,14 @@ impl UserSession {
     #[must_use]
     pub fn ids(&self) -> (u32, u32) {
         (self.uid, self.gid)
+    }
+
+    /// Tag the session's processes carry in [`SESSION_MARKER`]. Processes the
+    /// runner spawns into the session itself (a Plasma shell, say) take it in
+    /// their environment so the session reaper finds them.
+    #[must_use]
+    pub fn marker(&self) -> &str {
+        &self.marker
     }
 
     /// Wayland socket of the compositor, under the user's runtime directory.
@@ -746,6 +784,40 @@ pub fn run_as_user(
     command
         .output()
         .with_context(|| format!("running {program} as {user}"))
+}
+
+/// Starts `program` as `user` with a cleared environment plus `env` and leaves
+/// it running: session components the desktop does not spawn itself (the
+/// Plasma shell of a KWin session) belong to the session, not to the runner.
+/// Its output lands on the runner's journal. The caller tags it with
+/// [`SESSION_MARKER`] through `env`, so the session reaper takes it down with
+/// the rest of the session.
+pub fn spawn_as_user(
+    user: &str,
+    env: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+) -> Result<Child> {
+    let account = Account::lookup(user)?;
+    let identity = account.identity()?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", SESSION_PATH)
+        .env("HOME", &account.home)
+        .env("USER", user)
+        .env("LOGNAME", user)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null());
+    // SAFETY: the closure runs in the forked child before exec and only calls
+    // libc identity functions with values prepared before the fork.
+    unsafe {
+        command.pre_exec(move || identity.become_user());
+    }
+    command
+        .spawn()
+        .with_context(|| format!("spawning {program} as {user}"))
 }
 
 /// File identity of a socket: inode and modification time. The compositor
