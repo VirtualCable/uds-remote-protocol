@@ -104,6 +104,9 @@ pub struct X11Capture {
     height: u32,
     damage: u32,
     shm: Option<(u32, ShmSegment)>,
+    /// The first frame must be a full update: the client has no base image to
+    /// apply partial damage to.
+    first: bool,
 }
 
 /// Keyboard and pointer of the X session, over the shared connection.
@@ -156,6 +159,7 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
             height,
             damage,
             shm,
+            first: true,
         },
         X11Injector {
             conn,
@@ -262,9 +266,26 @@ impl FrameSource for X11Capture {
     }
 
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
-        let Some(rects) = self.take_damage(timeout)? else {
+        let first = std::mem::take(&mut self.first);
+        let Some(mut rects) = self.take_damage(if first { Duration::ZERO } else { timeout })?
+        else {
+            if first {
+                // No damage yet: the desktop was drawn before we subscribed,
+                // so still hand over the full root once.
+                let data = self.read_root()?;
+                return Ok(Some(CapturedFrame {
+                    width: self.width,
+                    height: self.height,
+                    stride: usize::try_from(self.width)? * 4,
+                    data,
+                    dirty_rects: vec![self.full_rect()],
+                }));
+            }
             return Ok(None);
         };
+        if first {
+            rects = vec![self.full_rect()];
+        }
         let data = self.read_root()?;
         Ok(Some(CapturedFrame {
             width: self.width,
