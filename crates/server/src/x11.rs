@@ -27,10 +27,11 @@ use x11rb::protocol::xproto::{
     BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, ImageFormat, KEY_PRESS_EVENT,
     KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
 };
+use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
-use crate::capture::{CapturedFrame, FrameSource, Rect};
+use crate::capture::{CapturedCursor, CapturedFrame, CursorUpdate, FrameSource, Rect};
 use crate::input::InputInjector;
 use crate::{keymap, pointer};
 
@@ -110,6 +111,10 @@ pub struct X11Capture {
     /// The first frame must be a full update: the client has no base image to
     /// apply partial damage to.
     first: bool,
+    /// Latest cursor shape, pending delivery on the next
+    /// `take_cursor_update`. Seeded at `open` and replaced on every
+    /// `XFixesCursorNotify` (XDamage never reports cursor changes).
+    cursor: Option<CapturedCursor>,
 }
 
 /// Keyboard and pointer of the X session, over the shared connection.
@@ -134,6 +139,18 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
         .context("the X server has no MIT-SHM extension")?;
     conn.extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
         .context("the X server has no XTEST extension")?;
+    conn.extension_information(xfixes::X11_EXTENSION_NAME)
+        .context("the X server has no XFIXES extension")?;
+    // XFIXES rejects requests until the version is negotiated; 2.0 is the
+    // first one with the cursor-image requests.
+    conn.xfixes_query_version(2, 0)
+        .context("cannot negotiate the XFIXES version")?
+        .reply()
+        .context("negotiating the XFIXES version")?;
+    conn.xfixes_select_cursor_input(root, xfixes::CursorNotifyMask::DISPLAY_CURSOR)
+        .context("cannot subscribe to cursor changes")?
+        .check()
+        .context("subscribing to cursor changes")?;
     // DAMAGE rejects every request with BadRequest until the client
     // negotiates a version first.
     conn.damage_query_version(1, 1)
@@ -166,6 +183,7 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
     }
 
     let conn = Arc::new(conn);
+    let cursor = fetch_cursor(&conn);
     Ok((
         X11Capture {
             conn: Arc::clone(&conn),
@@ -176,6 +194,7 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
             shm,
             frame: vec![0; usize::try_from(width * height * 4).unwrap_or(0)],
             first: true,
+            cursor,
         },
         X11Injector {
             conn,
@@ -186,10 +205,39 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
     ))
 }
 
+/// Reads the current cursor image as a wire shape. XFIXES pixels are
+/// straight (non-premultiplied) ARGB32; the wire format wants RGBA and has
+/// no XOR concept for X11 cursors.
+fn fetch_cursor(conn: &RustConnection) -> Option<CapturedCursor> {
+    let image = conn
+        .xfixes_get_cursor_image()
+        .ok()?
+        .reply()
+        .ok()?;
+    if image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(image.cursor_image.len() * 4);
+    for pixel in &image.cursor_image {
+        rgba.push(u8::try_from(pixel >> 16 & 0xFF).unwrap_or(0));
+        rgba.push(u8::try_from(pixel >> 8 & 0xFF).unwrap_or(0));
+        rgba.push(u8::try_from(pixel & 0xFF).unwrap_or(0));
+        rgba.push(u8::try_from(pixel >> 24 & 0xFF).unwrap_or(0));
+    }
+    Some(CapturedCursor {
+        width: image.width,
+        height: image.height,
+        hot_x: image.xhot,
+        hot_y: image.yhot,
+        rgba,
+        xor_mask: Vec::new(),
+    })
+}
+
 impl X11Capture {
     /// Damage rects since the last frame, waiting up to `timeout` for the
     /// first one. `None` means no damage within the timeout.
-    fn take_damage(&self, timeout: Duration) -> Result<Option<Vec<Rect>>> {
+    fn take_damage(&mut self, timeout: Duration) -> Result<Option<Vec<Rect>>> {
         let deadline = Instant::now() + timeout;
         let mut rects = Vec::new();
         loop {
@@ -208,6 +256,13 @@ impl X11Capture {
                         right: i32::from(area.x) + i32::from(area.width),
                         bottom: i32::from(area.y) + i32::from(area.height),
                     });
+                }
+                Some(Event::XfixesCursorNotify(_)) => {
+                    // Cursor changes carry no damage: refresh the pending
+                    // shape; the session loop picks it up on its next poll.
+                    if let Some(shape) = fetch_cursor(&self.conn) {
+                        self.cursor = Some(shape);
+                    }
                 }
                 Some(_) => {}
                 None => {
@@ -328,6 +383,13 @@ impl FrameSource for X11Capture {
             rects = vec![self.full_rect()];
         }
         Ok(Some(self.refresh(&rects)?))
+    }
+
+    fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
+        self.cursor.take().map(|shape| CursorUpdate {
+            visible: Some(true),
+            shape: Some(shape),
+        })
     }
 }
 
