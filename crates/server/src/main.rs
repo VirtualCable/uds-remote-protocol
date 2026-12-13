@@ -1299,6 +1299,7 @@ fn spawn_audio(
     preset: AudioPreset,
     clock_start: Instant,
     source_kind: &str,
+    audio_extra_delay_ms: u32,
     control: server::audio::AudioControl,
 ) -> Option<mpsc::Receiver<AudioPacket>> {
     let mut encoder = match codec::build_audio_encoder(&preset) {
@@ -1313,7 +1314,7 @@ fn spawn_audio(
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let frame_time = Duration::from_millis(u64::from(preset.frame_ms));
     std::thread::spawn(move || {
-        let Some(mut source) = create_audio_source(&kind, &preset) else {
+        let Some(mut source) = create_audio_source(&kind, &preset, audio_extra_delay_ms) else {
             return; // readiness channel dropped: the caller sees the failure
         };
         if ready_tx.send(()).is_err() {
@@ -1438,7 +1439,15 @@ fn spawn_audio(
 /// with a loud error — a silently-fake source would hide the
 /// misconfiguration. On Linux `pipewire` (and `auto`) captures the monitor
 /// of the session's default sink.
-fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn AudioSource>> {
+fn create_audio_source(
+    kind: &str,
+    preset: &AudioPreset,
+    #[cfg_attr(
+        not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))),
+        allow(unused_variables)
+    )]
+    audio_extra_delay_ms: u32,
+) -> Option<Box<dyn AudioSource>> {
     let synthetic = || {
         Box::new(server::audio::SyntheticSource::new(
             preset.sample_rate,
@@ -1481,7 +1490,7 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
     match kind {
         "synthetic" => Some(synthetic()),
         #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
-        "pipewire" => pipewire_loopback(preset, true),
+        "pipewire" => pipewire_loopback(preset, true, audio_extra_delay_ms),
         #[cfg(not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))))]
         "pipewire" => {
             error!("--audio-source pipewire needs Linux with the wayland feature; audio disabled");
@@ -1522,7 +1531,7 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
             }
             #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
             {
-                pipewire_loopback(preset, false)
+                pipewire_loopback(preset, false, audio_extra_delay_ms)
             }
             // Builds without a real backend must not stream the two-tone
             // generator to a user either: audio stays disabled.
@@ -1543,12 +1552,18 @@ fn create_audio_source(kind: &str, preset: &AudioPreset) -> Option<Box<dyn Audio
 }
 
 #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
-fn pipewire_loopback(preset: &AudioPreset, explicit: bool) -> Option<Box<dyn AudioSource>> {
+fn pipewire_loopback(
+    preset: &AudioPreset,
+    explicit: bool,
+    audio_extra_delay_ms: u32,
+) -> Option<Box<dyn AudioSource>> {
     match server::audio_pipewire::PipeWireLoopbackSource::new(
         preset.sample_rate,
         preset.channels,
         preset.frame_samples(),
-    ) {
+    )
+    .map(|s| s.with_extra_delay_ms(audio_extra_delay_ms))
+    {
         Ok(s) => Some(Box::new(s)),
         Err(e) => {
             if explicit {
@@ -2362,7 +2377,13 @@ async fn setup_audio(
         return Ok((None, AUDIO_CEILING_KBPS, None));
     };
     let control = server::audio::AudioControl::new(preset.bitrate_kbps, preset.fec);
-    let Some(rx) = spawn_audio(preset, clock_start, &args.audio_source, control.clone()) else {
+    let Some(rx) = spawn_audio(
+        preset,
+        clock_start,
+        &args.audio_source,
+        args.quality.audio_extra_delay_ms,
+        control.clone(),
+    ) else {
         return Ok((None, AUDIO_CEILING_KBPS, None));
     };
     let cfg = ControlMessage::AudioConfig {

@@ -253,6 +253,13 @@ pub struct QualityConfig {
     /// libvpx adaptive-quantization mode for the VP9 software leg (0 off,
     /// 3 perceptual; §18.76). No effect on MF/NVENC legs.
     pub vp9_aq: u32,
+    /// Extra audio pipeline latency (ms) subtracted from the audio capture
+    /// stamp, on top of the measured ring backlog. The audio path through
+    /// the session's sound server (app buffer → sink → monitor) adds a
+    /// constant delay the ring cannot see; fast video capture paths (X11
+    /// DAMAGE) then expose it as lips moving ahead of the sound. Wayland
+    /// video capture carries a similar constant latency, so it keeps 0.
+    pub audio_extra_delay_ms: u32,
     /// The level table, N0 (full) first; validated monotonic on load.
     pub levels: Vec<QualityLevelConfig>,
 }
@@ -316,6 +323,7 @@ impl Default for QualityConfig {
             h264_qp: 23,
             h264_quality: 75,
             vp9_aq: 0,
+            audio_extra_delay_ms: 0,
             levels: protocol::default_levels()
                 .iter()
                 .map(|l| QualityLevelConfig {
@@ -419,6 +427,10 @@ impl QualityConfig {
             "quality.h264_quality must be in 1..=100"
         );
         anyhow::ensure!(self.vp9_aq <= 3, "quality.vp9_aq must be in 0..=3");
+        anyhow::ensure!(
+            self.audio_extra_delay_ms <= 2000,
+            "quality.audio_extra_delay_ms must be in 0..=2000"
+        );
         Ok(())
     }
 
@@ -445,7 +457,7 @@ impl QualityConfig {
             .budget_kbps
             .map_or_else(|| "off".to_string(), |v| v.to_string());
         format!(
-            "vkbps={vkbps},budget={budget},akbps={},vfloor={},afloor={},minfps={},wc={},wcpu={},wbw={},phi={},plo={},rttf={},rtts={},rttbf={},jit={},loss={},b2d={},g2u={},cd={},h264rc={},h264qp={},h264q={},vp9aq={},levels={levels}",
+            "vkbps={vkbps},budget={budget},akbps={},vfloor={},afloor={},minfps={},wc={},wcpu={},wbw={},phi={},plo={},rttf={},rtts={},rttbf={},jit={},loss={},b2d={},g2u={},cd={},h264rc={},h264qp={},h264q={},vp9aq={},adlay={},levels={levels}",
             self.audio_kbps,
             self.video_floor_kbps,
             self.audio_floor_kbps,
@@ -467,6 +479,7 @@ impl QualityConfig {
             self.h264_qp,
             self.h264_quality,
             self.vp9_aq,
+            self.audio_extra_delay_ms,
         )
     }
 
@@ -526,6 +539,9 @@ impl QualityConfig {
                 "h264qp" => q.h264_qp = value.parse().context("bad h264qp")?,
                 "h264q" => q.h264_quality = value.parse().context("bad h264q")?,
                 "vp9aq" => q.vp9_aq = value.parse().context("bad vp9aq")?,
+                "adlay" => {
+                    q.audio_extra_delay_ms = value.parse().context("bad adlay")?;
+                }
                 "levels" => {
                     let mut rows = Vec::new();
                     for row in value.split(';').map(str::trim).filter(|r| !r.is_empty()) {

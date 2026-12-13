@@ -101,6 +101,9 @@ impl Drop for PipeWireCapture {
 #[derive(Clone, Default)]
 pub struct CursorSlot {
     shared: Arc<Mutex<CursorSlotState>>,
+    /// KWin writes premultiplied RGBA into the bitmap while tagging it as
+    /// straight RGBA; mutter's is straight. Set on the daemon (KWin) path.
+    premultiplied: bool,
 }
 
 #[derive(Default)]
@@ -117,6 +120,15 @@ impl CursorSlot {
         Self::default()
     }
 
+    /// An empty slot for a producer whose cursor bitmaps are premultiplied
+    /// (KWin's zkde_screencast writes `Format_RGBA8888_Premultiplied`).
+    pub fn new_premultiplied() -> Self {
+        Self {
+            premultiplied: true,
+            ..Self::default()
+        }
+    }
+
     /// Feeds the cursor metadata of one stream buffer.
     ///
     /// Mutter reuses cursor id 1 for every update and attaches the sprite
@@ -129,7 +141,7 @@ impl CursorSlot {
             return;
         }
         match cursor.bitmap() {
-            Some(bitmap) => match cursor_shape(cursor, bitmap) {
+            Some(bitmap) => match cursor_shape(cursor, bitmap, self.premultiplied) {
                 Some(shape) => lock(&self.shared).apply_shape(shape),
                 None => lock(&self.shared).set_visible(false),
             },
@@ -170,7 +182,7 @@ const MAX_CURSOR_DIM: u32 = 256;
 /// Converts the bitmap of one cursor metadata to a wire cursor shape
 /// (tightly packed RGBA8). `None` for empty, oversized, or unsupported
 /// bitmaps.
-fn cursor_shape(cursor: &MetaCursor, bitmap: &MetaBitmap) -> Option<CapturedCursor> {
+fn cursor_shape(cursor: &MetaCursor, bitmap: &MetaBitmap, premultiplied: bool) -> Option<CapturedCursor> {
     let size = bitmap.size();
     let (width, height) = (size.width, size.height);
     if width == 0 || height == 0 || width > MAX_CURSOR_DIM || height > MAX_CURSOR_DIM {
@@ -191,12 +203,21 @@ fn cursor_shape(cursor: &MetaCursor, bitmap: &MetaBitmap) -> Option<CapturedCurs
     let mut rgba = Vec::with_capacity(row * usize::try_from(height).ok()?);
     for y in 0..usize::try_from(height).ok()? {
         for pixel in data[y * stride..y * stride + row].as_chunks::<4>().0 {
-            let (c0, c2) = if swap_rb {
-                (pixel[2], pixel[0])
+            let (mut c0, mut c1, mut c2) = if swap_rb {
+                (pixel[2], pixel[1], pixel[0])
             } else {
-                (pixel[0], pixel[2])
+                (pixel[0], pixel[1], pixel[2])
             };
-            rgba.extend_from_slice(&[c0, pixel[1], c2, if opaque { 0xFF } else { pixel[3] }]);
+            let alpha = if opaque { 0xFF } else { pixel[3] };
+            if premultiplied && !opaque && alpha > 0 && alpha < 0xFF {
+                let unpremultiply = |c: u8| {
+                    (u16::from(c) * 255 / u16::from(alpha)).min(255) as u8
+                };
+                c0 = unpremultiply(c0);
+                c1 = unpremultiply(c1);
+                c2 = unpremultiply(c2);
+            }
+            rgba.extend_from_slice(&[c0, c1, c2, alpha]);
         }
     }
     let hotspot = cursor.hotspot();
@@ -380,16 +401,20 @@ fn format_pod(default_size: (u32, u32)) -> Result<Vec<u8>> {
     serialize_object(object)
 }
 
-/// Asks the producer to tag each buffer with `SPA_META_Cursor`. Mutter only
-/// allocates the cursor meta (position, hotspot, sprite bitmap) when the
+/// Asks the producer to tag each buffer with `SPA_META_Cursor`. Producers
+/// only allocate the cursor meta (position, hotspot, sprite bitmap) when the
 /// consumer requests it; without this param `find_meta::<MetaCursor>` never
-/// finds anything and the cursor shape never reaches the client. The size
-/// mirrors Mutter's own offer: cursor + bitmap structs plus a 384×384 RGBA
-/// sprite.
+/// finds anything and the cursor shape never reaches the client.
 fn cursor_meta_pod() -> Result<Vec<u8>> {
-    let size = std::mem::size_of::<spa::sys::spa_meta_cursor>()
-        + std::mem::size_of::<spa::sys::spa_meta_bitmap>()
-        + 384 * 384 * 4;
+    let fixed = std::mem::size_of::<spa::sys::spa_meta_cursor>()
+        + std::mem::size_of::<spa::sys::spa_meta_bitmap>();
+    // The size must be a range: `spa_pod_filter` matches scalar Meta sizes by
+    // equality, so offering only our preferred 384x384 silently drops the
+    // cursor meta when the producer declares a different one (KWin uses
+    // 256x256, mutter 384x384) and `find_meta::<MetaCursor>` then never finds
+    // anything on the buffers.
+    let max = i32::try_from(fixed + 384 * 384 * 4).unwrap_or(i32::MAX);
+    let min = i32::try_from(fixed + 64 * 64 * 4).unwrap_or(0);
     serialize_object(spa::pod::Object {
         type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
         id: spa::param::ParamType::Meta.as_raw(),
@@ -400,7 +425,14 @@ fn cursor_meta_pod() -> Result<Vec<u8>> {
             ),
             spa::pod::Property::new(
                 spa::sys::SPA_PARAM_META_size,
-                spa::pod::Value::Int(i32::try_from(size).unwrap_or(i32::MAX)),
+                spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Range {
+                        default: max,
+                        min,
+                        max,
+                    },
+                ))),
             ),
         ],
     })
