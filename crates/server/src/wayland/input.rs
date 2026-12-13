@@ -22,11 +22,18 @@ use crate::input::InputInjector;
 pub struct PortalInjector {
     commands: UnboundedSender<PortalCommand>,
     stream: PortalStream,
+    vertical_remainder: i32,
+    horizontal_remainder: i32,
 }
 
 impl PortalInjector {
     pub(super) fn new(commands: UnboundedSender<PortalCommand>, stream: PortalStream) -> Self {
-        Self { commands, stream }
+        Self {
+            commands,
+            stream,
+            vertical_remainder: 0,
+            horizontal_remainder: 0,
+        }
     }
 
     fn send(&self, command: PortalCommand) {
@@ -69,16 +76,25 @@ impl InputInjector for PortalInjector {
     }
 
     fn pointer_wheel(&mut self, delta: i16, hdelta: i16) {
-        if delta != 0 {
+        // NotifyPointerAxisDiscrete counts clicks, not protocol delta units.
+        let vertical = pointer::discrete_clicks(
+            &mut self.vertical_remainder,
+            pointer::vertical_steps(delta),
+        );
+        if vertical != 0 {
             self.send(PortalCommand::Scroll {
                 axis: Axis::Vertical,
-                steps: pointer::vertical_steps(delta),
+                steps: vertical,
             });
         }
-        if hdelta != 0 {
+        let horizontal = pointer::discrete_clicks(
+            &mut self.horizontal_remainder,
+            pointer::horizontal_steps(hdelta),
+        );
+        if horizontal != 0 {
             self.send(PortalCommand::Scroll {
                 axis: Axis::Horizontal,
-                steps: pointer::horizontal_steps(hdelta),
+                steps: horizontal,
             });
         }
     }

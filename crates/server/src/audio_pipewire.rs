@@ -24,7 +24,9 @@ use spa::pod::Pod;
 use tracing::{debug, info, warn};
 
 use super::audio::AudioSource;
-use crate::wayland::capture::PIPEWIRE_INIT;
+
+/// One-time PipeWire library init, shared with the Wayland capture.
+pub(crate) static PIPEWIRE_INIT: std::sync::Once = std::sync::Once::new();
 
 /// Ring capacity: overflow drops the oldest samples.
 const RING_MS: usize = 500;

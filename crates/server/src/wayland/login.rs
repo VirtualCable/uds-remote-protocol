@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Andres Schumann, aschumann at virtualcable dot es
+//          Adolfo Gómez, dkmaster at dkmon dot com
 
 //! Real login for a headless Wayland session. PAM authenticates the user and
 //! opens a logind session; then a headless wlroots compositor starts as that
@@ -25,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// PAM service whose stack already has password auth and pam_systemd.
 const PAM_SERVICE: &str = "login";
@@ -34,7 +35,10 @@ const PAM_SERVICE: &str = "login";
 const COMPOSITOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Environment variable that tags every process of one session.
-const SESSION_MARKER: &str = "UDSRP_SESSION";
+/// Environment variable tagging every process of a session, so the runner can
+/// find (and reap) them later. Read by [`session_processes`]; exported for the
+/// runner, which tags the session processes it spawns itself.
+pub const SESSION_MARKER: &str = "UDSRP_SESSION";
 
 /// Minimal libpam binding: the handful of calls a login needs. Declared here
 /// instead of generated, so the build needs neither bindgen nor libclang.
@@ -111,6 +115,12 @@ pub enum Desktop {
     /// GNOME Shell on its own socket and session bus, read through its
     /// ScreenCast and RemoteDesktop services.
     Gnome,
+    /// Headless KWin (virtual backend) with a Plasma shell, read through its
+    /// zkde_screencast stream, driven through org_kde_kwin_fake_input.
+    Kde,
+    /// Xvfb display with an X11 desktop (XFCE, MATE, LXDE...), read through
+    /// MIT-SHM/XDamage, driven through XTest.
+    X11,
 }
 
 /// Environment of a headless sway session.
@@ -131,8 +141,37 @@ const GNOME_ENV: [(&str, &str); 5] = [
     ("GDK_BACKEND", "wayland"),
     ("XDG_MENU_PREFIX", "gnome-"),
 ];
+/// Prefix of the name of the socket KWin listens on. Each session adds its own
+/// marker, so no two sessions share a name.
+const KWIN_SOCKET_PREFIX: &str = "kwin-urp";
+/// Environment of a headless KWin session. `XDG_MENU_PREFIX` is not cosmetic:
+/// without it KService hides every application, KWin finds no desktop file for
+/// the session agent and keeps its screencast/fake-input interfaces private.
+/// `KWIN_COMPOSE` selects QPainter: a headless session usually has no GPU node.
+/// `XDG_DATA_DIRS` is not here: it is built from the PAM value by
+/// `merged_data_dirs`.
+const KDE_ENV: [(&str, &str); 7] = [
+    ("XDG_CURRENT_DESKTOP", "KDE"),
+    ("XDG_SESSION_DESKTOP", "KDE"),
+    ("XDG_SESSION_TYPE", "wayland"),
+    ("XDG_MENU_PREFIX", "plasma-"),
+    ("QT_QPA_PLATFORM", "wayland"),
+    ("KDE_SESSION_VERSION", "6"),
+    ("KWIN_COMPOSE", "O2"),
+];
+/// Environment of the Xvfb server. The X desktop's own components get theirs
+/// from the runner; the server itself only needs the session type marker.
+const X11_ENV: [(&str, &str); 1] = [("XDG_SESSION_TYPE", "x11")];
+/// First display number tried for a session's Xvfb; low numbers belong to
+/// consoles and display managers.
+const X11_DISPLAY_BASE: u32 = 99;
 /// Freedesktop data dirs of a session when PAM sets none.
 const DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
+/// Data dir prepended to the private session bus's `XDG_DATA_DIRS`: service
+/// files the runner deploys under it shadow the system ones for everything
+/// activated on that bus (e.g. `org.freedesktop.secrets`, which has no
+/// keyring to talk to in a headless session and stalled activations on it).
+pub const DBUS_SHADOW_DIR: &str = "/usr/share/uds-rp";
 /// Where snapd exports the desktop files of snap applications.
 const SNAP_DESKTOP_DIR: &str = "/var/lib/snapd/desktop";
 
@@ -166,6 +205,8 @@ impl Desktop {
         match self {
             Self::Sway => "/usr/bin/sway",
             Self::Gnome => "/usr/bin/gnome-shell",
+            Self::Kde => "/usr/bin/kwin_wayland",
+            Self::X11 => "/usr/bin/Xvfb",
         }
     }
 
@@ -175,12 +216,14 @@ impl Desktop {
         match self {
             Self::Sway => "wayland-headless",
             Self::Gnome => "mutter",
+            Self::Kde => "kwin",
+            Self::X11 => "x11",
         }
     }
 
     /// Arguments for the compositor. Sway reads its config file when one is
-    /// given. GNOME Shell listens on `socket`, a name the caller makes unique with
-    /// [`unique_socket_name`].
+    /// given. GNOME Shell and KWin listen on `socket`, a name the caller makes
+    /// unique with [`unique_socket_name`].
     #[must_use]
     pub fn compositor_args<'a>(
         self,
@@ -196,6 +239,17 @@ impl Desktop {
                 "--wayland-display",
                 socket.unwrap_or(GNOME_SOCKET_PREFIX),
             ],
+            (Self::Kde, _) => vec!["--virtual", "-s", socket.unwrap_or(KWIN_SOCKET_PREFIX)],
+            // For X11 `socket` carries the display name (":99"); DAMAGE, XTEST
+            // and MIT-SHM are static Xvfb extensions, always on.
+            (Self::X11, _) => vec![
+                socket.unwrap_or(":99"),
+                "-screen",
+                "0",
+                "1920x1080x24",
+                "-nolisten",
+                "tcp",
+            ],
         }
     }
 
@@ -205,14 +259,17 @@ impl Desktop {
         match self {
             Self::Sway => &WLROOTS_ENV,
             Self::Gnome => &GNOME_ENV,
+            Self::Kde => &KDE_ENV,
+            Self::X11 => &X11_ENV,
         }
     }
 
-    /// Whether the session gets a private session bus. GNOME Shell and its
-    /// services talk over it, and the agent reaches them through it.
+    /// Whether the session gets a private session bus. GNOME Shell, KWin, the
+    /// X desktops and their services talk over it, and the agent reaches them
+    /// through it.
     #[must_use]
     pub fn needs_session_bus(self) -> bool {
-        matches!(self, Self::Gnome)
+        matches!(self, Self::Gnome | Self::Kde | Self::X11)
     }
 
     /// Prefix of the compositor's socket name, for a desktop that listens on a
@@ -221,10 +278,21 @@ impl Desktop {
     #[must_use]
     pub fn socket_prefix(self) -> Option<&'static str> {
         match self {
-            Self::Sway => None,
+            Self::Sway | Self::X11 => None,
             Self::Gnome => Some(GNOME_SOCKET_PREFIX),
+            Self::Kde => Some(KWIN_SOCKET_PREFIX),
         }
     }
+}
+
+/// First X display number nobody listens on: neither a lock file nor a socket
+/// of an earlier server. Sessions start at [`X11_DISPLAY_BASE`].
+#[must_use]
+pub fn free_x11_display() -> Option<u32> {
+    (X11_DISPLAY_BASE..X11_DISPLAY_BASE + 100).find(|number| {
+        !Path::new(&format!("/tmp/.X{number}-lock")).exists()
+            && !Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+    })
 }
 
 /// A socket name no earlier session used: `prefix` and this session's marker.
@@ -275,6 +343,7 @@ pub struct UserSession {
 impl UserSession {
     /// Authenticates, opens the session and starts the compositor as the user.
     /// Returns once the compositor has created its Wayland socket.
+    #[allow(clippy::too_many_lines)] // one arm per desktop environment grew it past the limit
     pub fn start(request: &SessionRequest<'_>) -> Result<Self> {
         let mut pam = PamLogin::start(request.user, request.password)?;
         pam.authenticate()?;
@@ -289,6 +358,10 @@ impl UserSession {
         // reads that directory as root.
         let runtime_dir = PathBuf::from(format!("/run/user/{}", account.uid));
         check_runtime_dir(&runtime_dir, account.uid)?;
+        if matches!(request.desktop, Desktop::Kde | Desktop::X11) {
+            ensure_pipewire(&account, &runtime_dir);
+            ensure_audio_sink(&account, &runtime_dir);
+        }
         let before = wayland_sockets(&runtime_dir)?;
         let (bus, bus_address) = if request.session_bus {
             let socket_name = format!("{SESSION_BUS_SOCKET}-{marker}");
@@ -309,7 +382,7 @@ impl UserSession {
             (None, None)
         };
 
-        let data_dirs = (request.desktop == Desktop::Gnome).then(|| {
+        let data_dirs = matches!(request.desktop, Desktop::Gnome | Desktop::Kde).then(|| {
             merged_data_dirs(
                 pam_env
                     .iter()
@@ -408,6 +481,14 @@ impl UserSession {
     #[must_use]
     pub fn ids(&self) -> (u32, u32) {
         (self.uid, self.gid)
+    }
+
+    /// Tag the session's processes carry in [`SESSION_MARKER`]. Processes the
+    /// runner spawns into the session itself (a Plasma shell, say) take it in
+    /// their environment so the session reaper finds them.
+    #[must_use]
+    pub fn marker(&self) -> &str {
+        &self.marker
     }
 
     /// Wayland socket of the compositor, under the user's runtime directory.
@@ -709,6 +790,73 @@ impl Identity {
     }
 }
 
+/// Runs `program` as `user` with a cleared environment plus `env`, capturing
+/// its output. Session setup steps (enabling a Shell extension through
+/// gsettings on the session's private bus) must run with the session's
+/// identity; su/sudo would open a PAM session of their own and pull the setup
+/// away from the runner's control.
+pub fn run_as_user(
+    user: &str,
+    env: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+) -> Result<std::process::Output> {
+    let account = Account::lookup(user)?;
+    let identity = account.identity()?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", SESSION_PATH)
+        .env("HOME", &account.home)
+        .env("USER", user)
+        .env("LOGNAME", user)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null());
+    // SAFETY: the closure runs in the forked child before exec and only calls
+    // libc identity functions with values prepared before the fork.
+    unsafe {
+        command.pre_exec(move || identity.become_user());
+    }
+    command
+        .output()
+        .with_context(|| format!("running {program} as {user}"))
+}
+
+/// Starts `program` as `user` with a cleared environment plus `env` and leaves
+/// it running: session components the desktop does not spawn itself (the
+/// Plasma shell of a KWin session) belong to the session, not to the runner.
+/// Its output lands on the runner's journal. The caller tags it with
+/// [`SESSION_MARKER`] through `env`, so the session reaper takes it down with
+/// the rest of the session.
+pub fn spawn_as_user(
+    user: &str,
+    env: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+) -> Result<Child> {
+    let account = Account::lookup(user)?;
+    let identity = account.identity()?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", SESSION_PATH)
+        .env("HOME", &account.home)
+        .env("USER", user)
+        .env("LOGNAME", user)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null());
+    // SAFETY: the closure runs in the forked child before exec and only calls
+    // libc identity functions with values prepared before the fork.
+    unsafe {
+        command.pre_exec(move || identity.become_user());
+    }
+    command
+        .spawn()
+        .with_context(|| format!("spawning {program} as {user}"))
+}
+
 /// File identity of a socket: inode and modification time. The compositor
 /// recreates its socket on every start, so the identity changes even when the
 /// name is an old one.
@@ -748,6 +896,104 @@ fn session_marker() -> String {
 }
 
 /// Ends the session: the compositor first, then every process of the session.
+/// KWin's screencast and the session agent both talk to the user's PipeWire
+/// daemon, and nothing starts it in a headless session (on a desktop, login
+/// does). Bring it up before the compositor, which connects on startup.
+/// Best-effort: a failure here only means the stream will not come up.
+fn ensure_pipewire(account: &Account, runtime_dir: &Path) {
+    let start = (|| {
+        let identity = account.identity()?;
+        let mut command = Command::new("systemctl");
+        command
+            .args([
+                "--user",
+                "try-restart",
+                "pipewire.socket",
+                "pipewire.service",
+                "pipewire-pulse.socket",
+                "pipewire-pulse.service",
+                "wireplumber.service",
+            ])
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env("HOME", &account.home)
+            .env("USER", account.name.to_str().unwrap_or_default())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: same pattern as the compositor spawn above.
+        unsafe {
+            command.pre_exec(move || identity.become_user());
+        }
+        command
+            .status()
+            .context("cannot run systemctl --user for the session PipeWire")
+    })();
+    match start {
+        Ok(status) if status.success() => {}
+        Ok(status) => warn!(user = account.uid, %status, "the session PipeWire did not start"),
+        Err(err) => warn!(user = account.uid, error = %format!("{err:#}"), "the session PipeWire did not start"),
+    }
+}
+
+/// Runs `program` as the session user with the runtime dir set and returns
+/// its output. Best-effort helper for session plumbing; callers decide how
+/// much of a failure matters.
+fn run_user_command(account: &Account, runtime_dir: &Path, program: &str, args: &[&str]) -> Result<std::process::Output> {
+    let identity = account.identity()?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("HOME", &account.home)
+        .env("USER", account.name.to_str().unwrap_or_default())
+        .stdin(Stdio::null());
+    // SAFETY: same pattern as the compositor spawn above.
+    unsafe {
+        command.pre_exec(move || identity.become_user());
+    }
+    command
+        .output()
+        .with_context(|| format!("cannot run {program} as the session user"))
+}
+
+/// A headless host has no audio hardware, so there is no sink whose monitor
+/// the agent could capture and no default endpoint for the desktop apps.
+/// Create a null sink then; a host with real devices is left untouched.
+/// Best-effort: a failure here only means the session has no audio.
+fn ensure_audio_sink(account: &Account, runtime_dir: &Path) {
+    const SINK: &str = "udsrp_session";
+    let listed = run_user_command(account, runtime_dir, "pactl", &["list", "sinks", "short"]);
+    match listed {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => return,
+        Ok(_) => {}
+        Err(err) => {
+            warn!(user = account.uid, error = %format!("{err:#}"), "cannot list the session sinks");
+            return;
+        }
+    }
+    let created = run_user_command(
+        account,
+        runtime_dir,
+        "pactl",
+        &[
+            "load-module",
+            "module-null-sink",
+            &format!("sink_name={SINK}"),
+            "sink_properties=device.description='UDS Remote Session'",
+        ],
+    );
+    match created {
+        Ok(output) if output.status.success() => {
+            let _ = run_user_command(account, runtime_dir, "pactl", &["set-default-sink", SINK]);
+            info!(user = account.uid, "session audio sink created ({SINK})");
+        }
+        Ok(output) => warn!(user = account.uid, status = %output.status, "the session audio sink was not created"),
+        Err(err) => warn!(user = account.uid, error = %format!("{err:#}"), "the session audio sink was not created"),
+    }
+}
+
 fn end_session(compositor: &mut Child, marker: &str) {
     stop_compositor(compositor);
     end_marked(marker);
@@ -767,6 +1013,42 @@ fn end_marked(marker: &str) {
     for victim in victims.iter().filter(|victim| !victim.exited()) {
         victim.signal(libc::SIGKILL);
     }
+}
+
+/// Ends every session a previous runner left behind. A runner that exits
+/// without serving its sessions to the end (a service restart, a crash)
+/// cannot run their cleanup: the compositor and the session's processes are
+/// adopted by init and stay alive, still carrying their session marker. The
+/// next runner reaps them here, before it accepts connections — no live
+/// session can exist yet at that point, so every marked process is an
+/// orphan. Returns the markers of the sessions it ended.
+#[must_use]
+pub fn end_orphaned_sessions() -> Vec<String> {
+    let mut markers: Vec<String> = Vec::new();
+    for entry in process_table() {
+        if entry.state == 'Z' {
+            continue;
+        }
+        if let Some(marker) = session_marker_of(entry.pid)
+            && !markers.contains(&marker)
+        {
+            markers.push(marker);
+        }
+    }
+    for marker in &markers {
+        end_marked(marker);
+    }
+    markers
+}
+
+/// The `UDSRP_SESSION` value in the process's initial environment, when it
+/// has one.
+fn session_marker_of(pid: libc::pid_t) -> Option<String> {
+    let env = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let prefix = format!("{SESSION_MARKER}=");
+    env.split(|byte| *byte == 0)
+        .find_map(|var| var.strip_prefix(prefix.as_bytes()))
+        .map(|value| String::from_utf8_lossy(value).into_owned())
 }
 
 /// A process of the session, held by a pidfd. Signals sent through it reach that
@@ -961,6 +1243,13 @@ fn spawn_session_bus(
 ) -> Result<(Child, String)> {
     let socket = runtime_dir.join(socket_name);
     let address = format!("unix:path={}", socket.display());
+    // The bus discovers activatable services through its own XDG_DATA_DIRS;
+    // the shadow dir comes first so runner-deployed files win over the system
+    // ones for everything activated on this bus.
+    let data_dirs = pam_env
+        .iter()
+        .find(|(key, _)| key == "XDG_DATA_DIRS")
+        .map_or_else(|| DEFAULT_DATA_DIRS.to_string(), |(_, value)| value.clone());
     let mut command = Command::new("dbus-daemon");
     command
         .args(["--session", "--nofork", "--nopidfile"])
@@ -970,6 +1259,7 @@ fn spawn_session_bus(
         .env("USER", user)
         .env("LOGNAME", user)
         .envs(pam_env.iter().cloned())
+        .env("XDG_DATA_DIRS", format!("{DBUS_SHADOW_DIR}:{data_dirs}"))
         .env("HOME", &account.home)
         .env(SESSION_MARKER, marker)
         .env("XDG_RUNTIME_DIR", runtime_dir)
@@ -1128,8 +1418,9 @@ mod tests {
 
     use super::{
         Account, COMPOSITOR_STOP_TIMEOUT, ProcessEntry, SESSION_MARKER, Victim, check_runtime_dir,
-        end_marked, ensure_account, first_new_socket, is_socket_name, merged_data_dirs,
-        process_table, read_entry, stop_compositor, unique_socket_name, wayland_sockets,
+        end_marked, end_orphaned_sessions, ensure_account, first_new_socket, is_socket_name,
+        merged_data_dirs, process_table, read_entry, stop_compositor, unique_socket_name,
+        wayland_sockets,
     };
 
     #[test]
@@ -1242,6 +1533,25 @@ mod tests {
 
         assert!(parent.try_wait().expect("status").is_some());
         assert!(!is_alive(child_pid));
+        assert!(bystander.try_wait().expect("status").is_none());
+        bystander.kill().expect("cleanup");
+        let _ = bystander.wait();
+    }
+
+    #[test]
+    fn end_orphaned_sessions_sweeps_every_marker_left_behind() {
+        let marker = format!("orphan-test-{}", std::process::id());
+        let mut parent = Command::new("sleep")
+            .arg("30")
+            .env(SESSION_MARKER, &marker)
+            .spawn()
+            .expect("tagged orphan");
+        let mut bystander = Command::new("sleep").arg("30").spawn().expect("bystander");
+
+        let swept = end_orphaned_sessions();
+
+        assert!(swept.contains(&marker));
+        assert!(parent.try_wait().expect("status").is_some());
         assert!(bystander.try_wait().expect("status").is_none());
         bystander.kill().expect("cleanup");
         let _ = bystander.wait();

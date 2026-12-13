@@ -355,6 +355,9 @@ impl Session {
                         protocol::SESSION_END_DENIED_BY_USER => {
                             "console takeover refused".to_string()
                         }
+                        protocol::SESSION_END_INVALID_DESKTOP => {
+                            "the requested desktop is not available on this server".to_string()
+                        }
                         other => format!("session refused by the server (reason {other})"),
                     };
                     let _ = emit(&self.events, ClientEvent::Error(text.clone()));

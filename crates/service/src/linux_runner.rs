@@ -15,6 +15,7 @@
 //! Connections are served one at a time, in the order they are accepted.
 
 use std::ffi::OsString;
+use std::fs;
 use std::future::Future;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
@@ -27,7 +28,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
-use server::wayland::login::{Desktop, SessionRequest, UserSession, unique_socket_name};
+use server::wayland::keymap;
+use server::wayland::login::{
+    DBUS_SHADOW_DIR, Desktop, SESSION_MARKER, SessionRequest, UserSession, end_orphaned_sessions,
+    free_x11_display, run_as_user, spawn_as_user, unique_socket_name,
+};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -47,6 +52,44 @@ const SOCKET_FD: libc::c_int = 3;
 /// runtime directory, so a shared name would let one session's end wipe the
 /// spool of another.
 const SPOOL_PREFIX: &str = "udsrp-spool-";
+
+/// Shell extension that hides and neutralizes the panel's screen-sharing
+/// indicator: GNOME shows it for every shared session and its button kills
+/// the sharing — the remote desktop included. Deployed system-wide by the
+/// runner and enabled per session. `shell-version` names the GNOME releases
+/// the extension is declared for; newer shells need it extended.
+const SHELL_EXTENSION_UUID: &str = "urp-disable-screensharing@virtualcable.net";
+const SHELL_EXTENSION_METADATA: &str = r#"{
+  "uuid": "urp-disable-screensharing@virtualcable.net",
+  "name": "UDS-RP: disable screen-sharing indicator",
+  "description": "Hides and neutralizes GNOME Shell's screen-sharing stop indicator so the local user cannot kill the remote session.",
+  "shell-version": ["47", "48"],
+  "version": 1
+}
+"#;
+const SHELL_EXTENSION_JS: &str = "import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {ScreenSharingIndicator} from 'resource:///org/gnome/shell/ui/status/remoteAccess.js';
+
+export default class UrpDisableScreenSharing {
+    enable() {
+        this._origSync = ScreenSharingIndicator.prototype._sync;
+        this._origStop = ScreenSharingIndicator.prototype._stopSharing;
+        ScreenSharingIndicator.prototype._sync = function () { this.hide(); };
+        ScreenSharingIndicator.prototype._stopSharing = function () {};
+        Main.panel.statusArea['screenSharing']?.hide();
+    }
+
+    disable() {
+        ScreenSharingIndicator.prototype._sync = this._origSync;
+        ScreenSharingIndicator.prototype._stopSharing = this._origStop;
+    }
+}
+";
+/// D-Bus service file deployed under [`DBUS_SHADOW_DIR`]: on the session's
+/// private bus, `org.freedesktop.secrets` resolves to /bin/false. A headless
+/// session has no keyring to unlock, and gnome-terminal waited ~25 s on the
+/// activation before starting.
+const SECRETS_SHADOW_SERVICE: &str = "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/bin/false\n";
 
 /// Settings shared by every connection.
 struct Runner {
@@ -107,6 +150,22 @@ pub fn run() -> Result<()> {
         .with_max_level(tracing::Level::INFO)
         .init();
     let runner = Arc::new(load_runner(parse_args()?)?);
+    // A previous runner may have exited without ending its sessions (service
+    // restart, crash): their compositors and session processes survive,
+    // adopted by init. Reap them before accepting connections.
+    let orphans = end_orphaned_sessions();
+    if !orphans.is_empty() {
+        info!(sessions = orphans.len(), "reaped sessions of a previous runner");
+    }
+    // Sessions may land on any installed desktop (the ticket can ask for
+    // one), so every servable desktop gets its integration, not only the
+    // configured one.
+    if Path::new(Desktop::Gnome.default_compositor()).exists() {
+        ensure_gnome_integration();
+    }
+    if Path::new(Desktop::Kde.default_compositor()).exists() {
+        ensure_kde_integration(&runner);
+    }
     accept_loop(runner)
 }
 
@@ -130,12 +189,12 @@ fn parse_args() -> Result<Options> {
             "--compositor-config" => options.compositor_config = Some(PathBuf::from(value)),
             "--server" => options.server = PathBuf::from(value),
             other => bail!(
-                "unknown argument {other}; usage: udsrp-service [--desktop sway|gnome] [--compositor PATH] [--compositor-config PATH] [--server PATH]"
+                "unknown argument {other}; usage: udsrp-service [--desktop sway|gnome|kde] [--compositor PATH] [--compositor-config PATH] [--server PATH]"
             ),
         }
     }
-    if options.desktop == Desktop::Gnome && options.compositor_config.is_some() {
-        bail!("--compositor-config configures sway; GNOME Shell takes no config file");
+    if options.desktop != Desktop::Sway && options.compositor_config.is_some() {
+        bail!("--compositor-config configures sway; the other desktops take no config file");
     }
     Ok(options)
 }
@@ -144,8 +203,405 @@ fn parse_desktop(value: &str) -> Result<Desktop> {
     match value {
         "sway" => Ok(Desktop::Sway),
         "gnome" => Ok(Desktop::Gnome),
-        other => bail!("unknown desktop {other}; use sway or gnome"),
+        "kde" => Ok(Desktop::Kde),
+        "x11" => Ok(Desktop::X11),
+        other => bail!("unknown desktop {other}; use sway, gnome, kde or x11"),
     }
+}
+
+/// Desktop a ticket asks for (the payload's `desktop` field): the
+/// technology and, for the X family, the exact session to prefer.
+#[derive(Debug, Clone, Copy)]
+enum DesktopRequest {
+    Gnome,
+    Kde,
+    /// X11, preferring this X session program (`None` = any installed one).
+    X11(Option<&'static str>),
+    /// First servable of KDE, GNOME, X11, in that order.
+    Auto,
+}
+
+/// Maps a ticket desktop name to its request. Unknown names are not an
+/// error here: the resolver falls back to the configured default.
+fn parse_desktop_request(value: &str) -> Option<DesktopRequest> {
+    Some(match value {
+        "gnome" => DesktopRequest::Gnome,
+        "kde" => DesktopRequest::Kde,
+        "xfce" => DesktopRequest::X11(Some("startxfce4")),
+        "mate" => DesktopRequest::X11(Some("mate-session")),
+        "lxde" => DesktopRequest::X11(Some("startlxde")),
+        "x11" => DesktopRequest::X11(None),
+        "auto" => DesktopRequest::Auto,
+        _ => return None,
+    })
+}
+
+/// The desktop one connection gets.
+struct SessionDesktop {
+    desktop: Desktop,
+    /// Compositor binary for `desktop`: the configured one when the
+    /// resolution lands on the configured desktop (the lab's `--compositor`
+    /// override keeps working), the desktop's default otherwise.
+    compositor: PathBuf,
+    /// X session the ticket pinned, when it asked for one.
+    preferred_x11: Option<&'static str>,
+}
+
+/// The X session to start: the pinned one when installed, the first
+/// installed of the preference list otherwise.
+fn x11_session(preferred: Option<&str>) -> Option<&'static (&'static str, &'static str)> {
+    fn installed(entry: &(&'static str, &'static str)) -> bool {
+        Path::new("/usr/bin").join(entry.0).exists()
+    }
+    preferred
+        .and_then(|name| X11_SESSIONS.iter().find(|(program, _)| *program == name))
+        .filter(|entry| installed(entry))
+        .or_else(|| X11_SESSIONS.iter().find(|entry| installed(entry)))
+}
+
+/// Whether this host can serve `desktop`: its compositor binary exists and,
+/// for the X family, at least one X session is installed.
+fn desktop_servable(desktop: Desktop, compositor: &Path, preferred_x11: Option<&str>) -> bool {
+    compositor.exists() && (desktop != Desktop::X11 || x11_session(preferred_x11).is_some())
+}
+
+/// Resolves the desktop of one connection: the ticket's choice when this
+/// host can serve it, the configured default otherwise. Only when neither
+/// is servable is the session refused (`SESSION_END_INVALID_DESKTOP`).
+fn resolve_session_desktop(runner: &Runner, ticket: Option<&str>) -> Result<SessionDesktop> {
+    let request = ticket.and_then(|name| {
+        parse_desktop_request(name).or_else(|| {
+            warn!(desktop = name, "ticket asks for an unknown desktop; the configured default applies");
+            None
+        })
+    });
+    let mut candidates: Vec<(Desktop, Option<&'static str>)> = match request {
+        Some(DesktopRequest::Gnome) => vec![(Desktop::Gnome, None)],
+        Some(DesktopRequest::Kde) => vec![(Desktop::Kde, None)],
+        Some(DesktopRequest::X11(program)) => vec![(Desktop::X11, program)],
+        Some(DesktopRequest::Auto) => vec![
+            (Desktop::Kde, None),
+            (Desktop::Gnome, None),
+            (Desktop::X11, None),
+        ],
+        None => Vec::new(),
+    };
+    if !candidates.iter().any(|(desktop, _)| *desktop == runner.desktop) {
+        candidates.push((runner.desktop, None));
+    }
+    for (desktop, preferred_x11) in candidates {
+        let compositor = if desktop == runner.desktop {
+            runner.compositor.clone()
+        } else {
+            PathBuf::from(desktop.default_compositor())
+        };
+        if desktop_servable(desktop, &compositor, preferred_x11) {
+            info!(?desktop, ticket = ticket.unwrap_or("-"), "session desktop resolved");
+            return Ok(SessionDesktop {
+                desktop,
+                compositor,
+                preferred_x11,
+            });
+        }
+        info!(?desktop, "desktop is not servable on this host; trying the next candidate");
+    }
+    bail!(
+        "invalid desktop: {} (and the configured default {:?} is unavailable too)",
+        ticket.unwrap_or("auto"),
+        runner.desktop
+    )
+}
+
+/// Desktop file naming the session agent, installed system-wide. KWin keeps
+/// its screencast and fake-input interfaces private unless the connecting
+/// binary (found through /proc/<pid>/exe) is the `Exec` of a desktop file
+/// listing them in `X-KDE-Wayland-Interfaces`. OS packages ship this file;
+/// the runner deploys it as well so a bare build works, with `Exec` pointing
+/// at the agent binary it will actually spawn.
+const AGENT_DESKTOP_FILE: &str = "/usr/share/applications/uds-rp-agent.desktop";
+const AGENT_DESKTOP_INTERFACES: &str = "org_kde_kwin_fake_input,zkde_screencast_unstable_v1";
+
+/// Deploys the system-wide KDE integration file: the desktop entry that
+/// authorizes the session agent for KWin's private interfaces. Best-effort:
+/// the runner must not fail over it, a session without it only gets no
+/// screen and no input.
+fn ensure_kde_integration(runner: &Runner) {
+    let exec = runner
+        .server
+        .canonicalize()
+        .unwrap_or_else(|_| runner.server.clone());
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName=UDS Remote Protocol session agent\nNoDisplay=true\nExec={}\nX-KDE-Wayland-Interfaces={}\n",
+        exec.display(),
+        AGENT_DESKTOP_INTERFACES,
+    );
+    write_if_stale(Path::new(AGENT_DESKTOP_FILE), &content);
+}
+
+/// Deploys the system-wide GNOME integration files: the shell extension that
+/// neutralizes the screen-sharing indicator, and the D-Bus service shadow
+/// that keeps `org.freedesktop.secrets` unactivatable on the sessions'
+/// private bus. Best-effort: the runner must not fail over them, a session
+/// without them only shows the indicator again or starts terminals slowly.
+fn ensure_gnome_integration() {
+    let extension_dir = Path::new("/usr/share/gnome-shell/extensions").join(SHELL_EXTENSION_UUID);
+    write_if_stale(
+        &extension_dir.join("metadata.json"),
+        SHELL_EXTENSION_METADATA,
+    );
+    write_if_stale(&extension_dir.join("extension.js"), SHELL_EXTENSION_JS);
+    write_if_stale(
+        &Path::new(DBUS_SHADOW_DIR).join("dbus-1/services/org.freedesktop.secrets.service"),
+        SECRETS_SHADOW_SERVICE,
+    );
+}
+
+/// Writes `content` to `path` unless the file already holds exactly that.
+fn write_if_stale(path: &Path, content: &str) {
+    if fs::read_to_string(path).is_ok_and(|current| current == content) {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        warn!(path = %path.display(), "integration file has no parent directory");
+        return;
+    };
+    let written = fs::create_dir_all(parent).and_then(|()| fs::write(path, content));
+    match written {
+        Ok(()) => info!(path = %path.display(), "deployed GNOME integration file"),
+        Err(err) => warn!(path = %path.display(), "cannot deploy GNOME integration file: {err}"),
+    }
+}
+
+/// Enables the screen-sharing-neutralizing extension in one session: the
+/// user's enabled list is read, ours is appended when missing, and written
+/// back through gsettings as the session user on the session's private bus —
+/// the same path a desktop would use, so dconf persists it. GNOME Shell
+/// watches the key and loads the extension live, even mid-startup.
+fn enable_shell_extension(user: &str, bus_address: &str) {
+    let env = [("DBUS_SESSION_BUS_ADDRESS", bus_address)];
+    let current = run_as_user(
+        user,
+        &env,
+        "gsettings",
+        &["get", "org.gnome.shell", "enabled-extensions"],
+    );
+    let current = match current {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot read the enabled shell extensions");
+            return;
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot read the enabled shell extensions");
+            return;
+        }
+    };
+    let mut extensions = parse_enabled_extensions(&current);
+    if extensions.iter().any(|uuid| uuid == SHELL_EXTENSION_UUID) {
+        return;
+    }
+    extensions.push(SHELL_EXTENSION_UUID.to_string());
+    let value = format!(
+        "[{}]",
+        extensions
+            .iter()
+            .map(|uuid| format!("'{uuid}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    match run_as_user(
+        user,
+        &env,
+        "gsettings",
+        &["set", "org.gnome.shell", "enabled-extensions", &value],
+    ) {
+        Ok(out) if out.status.success() => {
+            info!(user, "screen-sharing indicator neutralized for the session");
+        }
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot enable the shell extension");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot enable the shell extension");
+        }
+    }
+}
+
+/// Gives a GNOME session the system's keyboard layout when its user has no
+/// input sources of their own. Headless GNOME starts on "us" regardless of
+/// localectl, and the scancodes the client sends are interpreted with the
+/// session layout — which belongs to the golden image (the admin sets it
+/// with `localectl set-x11-keymap`). Sources the user chose always win.
+fn apply_system_keyboard_layout(user: &str, bus_address: &str) {
+    let names = keymap::system_names();
+    let layout = if names.variant.is_empty() {
+        names.layout
+    } else {
+        format!("{}+{}", names.layout, names.variant)
+    };
+    let env = [("DBUS_SESSION_BUS_ADDRESS", bus_address)];
+    let current = run_as_user(
+        user,
+        &env,
+        "gsettings",
+        &["get", "org.gnome.desktop.input-sources", "sources"],
+    );
+    let current = match current {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot read the session input sources");
+            return;
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot read the session input sources");
+            return;
+        }
+    };
+    if current.contains("('") {
+        return;
+    }
+    let value = format!("[('xkb', '{layout}')]");
+    match run_as_user(
+        user,
+        &env,
+        "gsettings",
+        &["set", "org.gnome.desktop.input-sources", "sources", &value],
+    ) {
+        Ok(out) if out.status.success() => {
+            info!(user, layout, "session keyboard layout set from the system configuration");
+        }
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot set the session keyboard layout");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot set the session keyboard layout");
+        }
+    }
+}
+
+/// Desktop environment of a KWin session: KWin is only the compositor, so the
+/// shell (plasmashell) and the session services (kded6) are spawned here,
+/// inside the session — its Wayland socket, its private bus and the session
+/// tag, so the session reaper takes them down with the compositor. The sycoca
+/// refresh comes first: KWin authorizes the agent through the desktop file
+/// the runner deploys, and a stale sycoca would hide it.
+fn start_kde_desktop(account: &Account, marker: &str) {
+    let user = account.user.as_str();
+    let runtime_dir = account.runtime_dir.to_string_lossy().into_owned();
+    let display = account.display.to_string_lossy().into_owned();
+    let sycoca_env = [
+        ("XDG_RUNTIME_DIR", runtime_dir.as_str()),
+        ("XDG_MENU_PREFIX", "plasma-"),
+    ];
+    match run_as_user(user, &sycoca_env, "kbuildsycoca6", &["--noincremental"]) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot refresh the session sycoca");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot refresh the session sycoca");
+        }
+    }
+    let Some(bus) = account.bus_address.as_deref() else {
+        warn!(user, "KDE session has no private bus; the shell is not started");
+        return;
+    };
+    let env = [
+        ("XDG_RUNTIME_DIR", runtime_dir.as_str()),
+        ("WAYLAND_DISPLAY", display.as_str()),
+        ("DBUS_SESSION_BUS_ADDRESS", bus),
+        ("XDG_CURRENT_DESKTOP", "KDE"),
+        ("XDG_SESSION_DESKTOP", "KDE"),
+        ("XDG_SESSION_TYPE", "wayland"),
+        ("XDG_MENU_PREFIX", "plasma-"),
+        ("QT_QPA_PLATFORM", "wayland"),
+        ("KDE_SESSION_VERSION", "6"),
+        ("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+        ("LANG", "C.UTF-8"),
+        (SESSION_MARKER, marker),
+    ];
+    for program in ["plasmashell", "kded6"] {
+        match spawn_as_user(user, &env, program, &[]) {
+            Ok(_child) => info!(user, program, "KDE session component started"),
+            Err(err) => warn!(user, program, error = %format!("{err:#}"), "cannot start the KDE session component"),
+        }
+    }
+}
+
+/// X desktops served, in preference order: (session program, XDG desktop name).
+const X11_SESSIONS: [(&str, &str); 3] = [
+    ("startxfce4", "XFCE"),
+    ("mate-session", "MATE"),
+    ("startlxde", "LXDE"),
+];
+
+/// Starts the X desktop of the session and points its keymap at the system's,
+/// so the scancodes the client sends mean the same keys they do on a console.
+/// `preferred` pins the X session when the ticket asked for one.
+fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
+    let user = account.user.as_str();
+    let runtime_dir = account.runtime_dir.to_string_lossy().into_owned();
+    let display = account.display.to_string_lossy().into_owned();
+    let Some(&(program, xdg)) = x11_session(preferred) else {
+        warn!(user, "no X desktop session found (startxfce4, mate-session, startlxde); the display stays empty");
+        return;
+    };
+    let Some(bus) = account.bus_address.as_deref() else {
+        warn!(user, "X11 session has no private bus; the desktop is not started");
+        return;
+    };
+    let env = [
+        ("XDG_RUNTIME_DIR", runtime_dir.as_str()),
+        ("DISPLAY", display.as_str()),
+        ("DBUS_SESSION_BUS_ADDRESS", bus),
+        ("XDG_CURRENT_DESKTOP", xdg),
+        ("XDG_SESSION_DESKTOP", xdg),
+        ("XDG_SESSION_TYPE", "x11"),
+        ("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+        ("LANG", "C.UTF-8"),
+        (SESSION_MARKER, marker),
+    ];
+    match spawn_as_user(user, &env, program, &[]) {
+        Ok(_child) => info!(user, program, "X desktop session started"),
+        Err(err) => {
+            warn!(user, program, error = %format!("{err:#}"), "cannot start the X desktop session");
+            return;
+        }
+    }
+    let names = keymap::system_names();
+    let mut args = vec![
+        "-rules", names.rules.as_str(),
+        "-model", names.model.as_str(),
+        "-layout", names.layout.as_str(),
+    ];
+    if !names.variant.is_empty() {
+        args.extend(["-variant", names.variant.as_str()]);
+    }
+    if !names.options.is_empty() {
+        args.extend(["-option", names.options.as_str()]);
+    }
+    match run_as_user(user, &[("DISPLAY", display.as_str())], "setxkbmap", &args) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot apply the system keyboard layout");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot apply the system keyboard layout");
+        }
+    }
+}
+
+/// The quoted entries of a GVariant string array (`['a@b', 'c']`, `@as []`).
+fn parse_enabled_extensions(value: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('\'') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('\'') else { break };
+        entries.push(rest[..end].to_string());
+        rest = &rest[end + 1..];
+    }
+    entries
 }
 
 fn load_runner(options: Options) -> Result<Runner> {
@@ -246,6 +702,21 @@ fn serve_connection(
     let video = grant.video.as_ref();
     let credentials = logon.context("the ticket carries no logon credentials")?;
 
+    let session_desktop = match resolve_session_desktop(&runner, grant.desktop.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            warn!(%peer, error = %format!("{err:#}"), "session refused: no servable desktop");
+            let refusal = protocol::ControlMessage::SessionEnd {
+                reason: protocol::SESSION_END_INVALID_DESKTOP,
+            };
+            if let Ok(encoded) = refusal.encode() {
+                let _ = runtime.block_on(stream.send(protocol::channel::CONTROL, &encoded));
+            }
+            return Err(err);
+        }
+    };
+    let desktop = session_desktop.desktop;
+
     runtime.block_on(
         stream.send(
             protocol::channel::CONTROL,
@@ -255,18 +726,32 @@ fn serve_connection(
             .encode()?,
         ),
     )?;
-    let mut session = login(&runner, &credentials.user, &credentials.password)?;
+    let mut session = login(&runner, &session_desktop, &credentials.user, &credentials.password)?;
     let bus_address = session.bus_address().map(str::to_owned);
     let socket_path = session.socket().to_path_buf();
-    let runtime_dir = socket_path
-        .parent()
-        .context("the compositor socket has no directory")?
-        .to_path_buf();
-    let display = socket_path
-        .file_name()
-        .context("the compositor socket has no name")?
-        .to_os_string();
     let (uid, gid) = session.ids();
+    // The X11 socket lives in the shared /tmp/.X11-unix, not in the account's
+    // runtime directory, and its display is the socket name with a colon.
+    let runtime_dir = if desktop == Desktop::X11 {
+        PathBuf::from(format!("/run/user/{uid}"))
+    } else {
+        socket_path
+            .parent()
+            .context("the compositor socket has no directory")?
+            .to_path_buf()
+    };
+    let display = if desktop == Desktop::X11 {
+        let name = socket_path
+            .file_name()
+            .context("the compositor socket has no name")?
+            .to_string_lossy();
+        std::ffi::OsString::from(format!(":{}", name.trim_start_matches('X')))
+    } else {
+        socket_path
+            .file_name()
+            .context("the compositor socket has no name")?
+            .to_os_string()
+    };
     let account = Account {
         user: credentials.user.clone(),
         runtime_dir,
@@ -277,6 +762,18 @@ fn serve_connection(
     };
     drop(credentials);
     info!(%peer, user = %account.user, "headless session ready");
+    if desktop == Desktop::Gnome
+        && let Some(bus) = &account.bus_address
+    {
+        enable_shell_extension(&account.user, bus);
+        apply_system_keyboard_layout(&account.user, bus);
+    }
+    if desktop == Desktop::Kde {
+        start_kde_desktop(&account, session.marker());
+    }
+    if desktop == Desktop::X11 {
+        start_x11_desktop(&account, session.marker(), session_desktop.preferred_x11);
+    }
 
     runtime.block_on(stream.send(
         protocol::channel::CONTROL,
@@ -336,7 +833,7 @@ fn serve_connection(
     };
 
     let _spool = SessionSpool(account.spool_dir());
-    let mut child = spawn_agent(&runner, &account, &agent, socket.as_raw_fd())?;
+    let mut child = spawn_agent(&runner, desktop, &account, &agent, socket.as_raw_fd())?;
     drop(socket);
     let status = wait_for_agent(&mut child, || session.compositor_exited())
         .context("waiting for the session agent")?;
@@ -519,24 +1016,37 @@ async fn settle_abandoned<P: ConnectionProvider + ?Sized + 'static>(
     }
 }
 
-fn login(runner: &Runner, user: &str, password: &str) -> Result<UserSession> {
+fn login(runner: &Runner, session_desktop: &SessionDesktop, user: &str, password: &str) -> Result<UserSession> {
+    let desktop = session_desktop.desktop;
     let config = runner
         .compositor_config
         .as_ref()
         .map(|path| path.display().to_string());
-    let socket = runner.desktop.socket_prefix().map(unique_socket_name);
-    let compositor_args = runner
-        .desktop
-        .compositor_args(config.as_deref(), socket.as_deref());
+    // X11 displays are numbered, not named: the first free one becomes both
+    // the Xvfb argument and the socket the session waits for.
+    let x11_display = if desktop == Desktop::X11 {
+        Some(free_x11_display().context("no free X11 display")?)
+    } else {
+        None
+    };
+    let x11_name = x11_display.map(|number| format!(":{number}"));
+    let socket = match x11_display {
+        Some(number) => Some(format!("/tmp/.X11-unix/X{number}")),
+        None => desktop.socket_prefix().map(unique_socket_name),
+    };
+    let compositor_args = desktop.compositor_args(
+        config.as_deref(),
+        x11_name.as_deref().or(socket.as_deref()),
+    );
     UserSession::start(&SessionRequest {
         user,
         password,
-        compositor: &runner.compositor,
+        compositor: &session_desktop.compositor,
         compositor_args: &compositor_args,
-        desktop: runner.desktop,
-        compositor_env: runner.desktop.compositor_env(),
+        desktop,
+        compositor_env: desktop.compositor_env(),
         socket_timeout: LOGIN_TIMEOUT,
-        session_bus: runner.desktop.needs_session_bus(),
+        session_bus: desktop.needs_session_bus(),
         socket_name: socket.as_deref(),
     })
     .with_context(|| format!("starting the session of {user}"))
@@ -544,11 +1054,12 @@ fn login(runner: &Runner, user: &str, password: &str) -> Result<UserSession> {
 
 fn spawn_agent(
     runner: &Runner,
+    desktop: Desktop,
     account: &Account,
     agent: &AgentConfig,
     socket_fd: libc::c_int,
 ) -> Result<Child> {
-    let mut command = agent_command(&runner.server, runner.desktop.agent_source(), account);
+    let mut command = agent_command(&runner.server, desktop.agent_source(), account);
     command.stdin(Stdio::piped());
     let (uid, gid) = (account.uid, account.gid);
     // SAFETY: the closure runs in the forked child before exec and only makes
@@ -573,13 +1084,17 @@ fn agent_command(server: &Path, source: &str, account: &Account) -> Command {
         .arg(account.spool_dir())
         .env_clear()
         .env("XDG_RUNTIME_DIR", &account.runtime_dir)
-        .env("WAYLAND_DISPLAY", &account.display)
         .env("HOME", &account.runtime_dir)
         .env("USER", &account.user)
         .env("LOGNAME", &account.user)
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("RUST_LOG", "info")
+        .env("RUST_LOG", "debug")
         .current_dir(&account.runtime_dir);
+    if source == "x11" {
+        command.env("DISPLAY", &account.display);
+    } else {
+        command.env("WAYLAND_DISPLAY", &account.display);
+    }
     if let Some(address) = &account.bus_address {
         command.env("DBUS_SESSION_BUS_ADDRESS", address);
     }
@@ -711,6 +1226,28 @@ fn stop_agent(child: &mut Child) -> io::Result<()> {
         std::thread::sleep(AGENT_POLL);
     }
     child.kill()
+}
+
+#[cfg(test)]
+mod gnome_integration_tests {
+    use super::parse_enabled_extensions;
+
+    #[test]
+    fn enabled_extensions_parse_the_gvariant_string_array() {
+        assert_eq!(
+            parse_enabled_extensions("['a@b', 'c@d']\n"),
+            vec!["a@b".to_string(), "c@d".to_string()]
+        );
+        assert_eq!(
+            parse_enabled_extensions("['urp-disable-screensharing@virtualcable.net']"),
+            vec!["urp-disable-screensharing@virtualcable.net".to_string()]
+        );
+        assert!(parse_enabled_extensions("@as []").is_empty());
+        assert!(parse_enabled_extensions("[]").is_empty());
+        assert!(parse_enabled_extensions("").is_empty());
+        // A truncated value yields what parses, not a panic.
+        assert_eq!(parse_enabled_extensions("['a@b', '"), vec!["a@b".to_string()]);
+    }
 }
 
 #[cfg(test)]

@@ -45,6 +45,11 @@ clipboard = true
 storage = false
 smartcard = false
 
+# Desktop the session asks for (Linux only): "gnome", "kde", "xfce",
+# "mate", "lxde" or "auto". Unknown or unavailable values fall back to the
+# runner's --desktop default; absent = the runner decides.
+# desktop = "auto"
+
 # [limits] — hardening caps against untrusted clients (top-level, like
 # [quality]). Absent keys keep the defaults shown here.
 # [limits]

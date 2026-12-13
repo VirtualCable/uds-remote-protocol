@@ -16,7 +16,7 @@
 pub mod audio;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod audio_endpoint;
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
 pub mod audio_pipewire;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod audio_uds;
@@ -39,7 +39,7 @@ pub mod fps;
 pub mod handoff;
 pub mod input;
 pub mod mic;
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
 pub mod mic_pipewire;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod mic_uds;
@@ -61,5 +61,11 @@ pub mod smartcard;
 pub mod smartcard_pipe;
 pub mod storage;
 pub mod synthetic;
+#[cfg(target_os = "linux")]
+pub mod keymap;
+#[cfg(target_os = "linux")]
+pub(crate) mod pointer;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
+#[cfg(all(target_os = "linux", feature = "x11"))]
+pub mod x11;

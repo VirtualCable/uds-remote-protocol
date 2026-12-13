@@ -5,6 +5,7 @@
 
 //! Pointer and wheel translation from protocol units to portal units.
 
+#[cfg(any(feature = "wayland", test))]
 use protocol::PointerButton;
 
 /// Portal vertical steps are positive for scroll down; the protocol wheel is
@@ -12,6 +13,7 @@ use protocol::PointerButton;
 const VERTICAL_SIGN: i32 = -1;
 
 /// evdev `BTN_*` code of a protocol pointer button.
+#[cfg(any(feature = "wayland", test))]
 pub fn evdev_button(button: PointerButton) -> i32 {
     match button {
         PointerButton::Left => 0x110,   // BTN_LEFT
@@ -40,6 +42,19 @@ pub fn vertical_steps(delta: i16) -> i32 {
 /// Horizontal scroll steps for a protocol wheel delta (positive = right).
 pub fn horizontal_steps(delta: i16) -> i32 {
     i32::from(delta)
+}
+
+/// One wheel notch in protocol delta units.
+pub const WHEEL_NOTCH: i32 = 120;
+
+/// Turns signed steps (120 per notch) into discrete clicks for APIs such as
+/// the portal's `NotifyPointerAxisDiscrete`, which count clicks, not deltas.
+/// Sub-notch remainders (trackpads) accumulate across calls.
+pub fn discrete_clicks(remainder: &mut i32, steps: i32) -> i32 {
+    let total = *remainder + steps;
+    let clicks = total / WHEEL_NOTCH;
+    *remainder = total % WHEEL_NOTCH;
+    clicks
 }
 
 #[cfg(test)]
@@ -84,5 +99,16 @@ mod tests {
     fn wheel_right_is_positive_horizontal_steps() {
         assert_eq!(horizontal_steps(1), 1);
         assert_eq!(horizontal_steps(-3), -3);
+    }
+
+    #[test]
+    fn discrete_clicks_accumulate_sub_notch_deltas() {
+        let mut remainder = 0;
+        assert_eq!(super::discrete_clicks(&mut remainder, 120), 1);
+        assert_eq!(super::discrete_clicks(&mut remainder, 60), 0);
+        assert_eq!(super::discrete_clicks(&mut remainder, 60), 1);
+        assert_eq!(super::discrete_clicks(&mut remainder, -150), -1);
+        assert_eq!(super::discrete_clicks(&mut remainder, -150), -1);
+        assert_eq!(remainder, -60);
     }
 }
