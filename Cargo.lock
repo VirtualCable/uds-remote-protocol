@@ -2050,6 +2050,7 @@ dependencies = [
  "client",
  "codec",
  "flume 0.12.0",
+ "libc",
  "minifb",
  "protocol",
  "server-config",

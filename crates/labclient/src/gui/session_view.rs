@@ -226,6 +226,7 @@ impl SessionView {
                     // cursor cannot XOR-invert masked-color shapes, so it
                     // stays hidden for the whole session.
                     window.set_cursor_visible(false);
+                    hide_cursor_xfixes(window);
                 }
                 ClientEvent::DisplayInfo {
                     display_id,
@@ -777,6 +778,40 @@ impl SessionView {
         })
     }
 }
+
+/// Hides the OS cursor server-side via XFIXES on X11 sessions (Linux):
+/// winit hides it with a transparent cursor icon, which some X servers
+/// (MobaXterm and other remote/Windows-hosted ones) still paint.
+#[cfg(target_os = "linux")]
+fn hide_cursor_xfixes(window: &Window) {
+    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+    type HideFn = unsafe extern "C" fn(*mut core::ffi::c_void, core::ffi::c_ulong);
+
+    let (Ok(display), Ok(handle)) = (window.display_handle(), window.window_handle()) else {
+        return;
+    };
+    let (RawDisplayHandle::Xlib(display), RawWindowHandle::Xlib(xwindow)) =
+        (display.as_raw(), handle.as_raw())
+    else {
+        return; // Wayland: winit's hide already goes through the compositor.
+    };
+    unsafe {
+        let lib = libc::dlopen(c"libXfixes.so.3".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        if lib.is_null() {
+            return;
+        }
+        let sym = libc::dlsym(lib, c"XFixesHideCursor".as_ptr());
+        if !sym.is_null() {
+            let hide: HideFn = core::mem::transmute(sym);
+            let Some(display) = display.display else { return };
+            hide(display.as_ptr(), xwindow.window);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hide_cursor_xfixes(_window: &Window) {}
 
 /// Builds the two sprite textures from a wire cursor shape: the RGBA one
 /// with XOR pixels' alpha zeroed (the invert pass draws them), and the R8
