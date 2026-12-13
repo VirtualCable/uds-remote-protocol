@@ -19,7 +19,7 @@ IMAGE=${IMAGE:-uds-rp-builder-linux}
 PROFILE=${PROFILE:-release}
 JOBS=${JOBS:-$(nproc)}
 VOLUME=${VOLUME:-udsrp-target-linux}
-FEATURES=${FEATURES:-wayland,wayland-headless,ladder,vp9,jpeg}
+FEATURES=${FEATURES:-wayland,wayland-headless,x11,ladder,vp9,jpeg}
 
 cd "$(dirname "$0")"
 # docker build reuses cached layers, so running it every time keeps the image
