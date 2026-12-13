@@ -425,9 +425,9 @@ mod tests {
         // Damage must keep flowing after the first frame: draw something on
         // the display from outside (e.g. `xclock -update 1`) and this second
         // frame should arrive carrying its rects.
-        let second = capture
-            .next_frame(Duration::from_secs(10))
-            .expect("reading a second frame");
+        let second = capture.next_frame(Duration::from_secs(10));
+        println!("x11 second frame result: {:?}", second.as_ref().map(|o| o.as_ref().map(|f| f.dirty_rects.len())));
+        let second = second.expect("reading a second frame");
         match second {
             Some(f) => println!("x11 second frame: {} dirty rects", f.dirty_rects.len()),
             None => {
