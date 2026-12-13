@@ -224,7 +224,9 @@ pub fn open(_runtime_dir: &Path) -> Result<(KwinCapture, KwinInjector)> {
     let output: WlOutput = globals
         .bind(&qh, 1..=4, ())
         .context("the KWin session has no wl_output")?;
-    let screencast: ZkdeScreencastUnstableV1 = globals.bind(&qh, 5..=5, ()).context(
+    // KWin 6.3 advertises v5 of the stream; the bindings cover up to v4, and
+    // everything this client needs (stream_output + created/failed) is in v1.
+    let screencast: ZkdeScreencastUnstableV1 = globals.bind(&qh, 1..=4, ()).context(
         "KWin does not expose zkde_screencast_unstable_v1; is uds-rp-agent.desktop \
          installed and XDG_MENU_PREFIX=plasma- set?",
     )?;
@@ -293,6 +295,7 @@ fn connect_fake_input(geometry: FrameSlot) -> Result<KwinInjector> {
     let conn = Connection::connect_to_env().context("connecting to the KWin session")?;
     let (globals, mut queue) =
         registry_queue_init::<State>(&conn).context("cannot list the KWin globals")?;
+    // keyboard_key is since v4; KWin 6.3 offers v5, which the bindings cover.
     let fake_input: OrgKdeKwinFakeInput = globals.bind(&queue.handle(), 4..=5, ()).context(
         "KWin does not expose org_kde_kwin_fake_input; is uds-rp-agent.desktop \
          installed and XDG_MENU_PREFIX=plasma- set?",

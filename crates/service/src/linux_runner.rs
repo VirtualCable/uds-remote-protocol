@@ -399,6 +399,30 @@ fn start_kde_desktop(account: &Account, marker: &str) {
         warn!(user, "KDE session has no private bus; the shell is not started");
         return;
     };
+    // KWin's screencast and the agent both need the user's PipeWire daemon.
+    // Nothing else starts it in a headless session (on a desktop, login does),
+    // and a stale socket unit can leave it dead, so make sure it is up.
+    let pipewire_env = [("XDG_RUNTIME_DIR", runtime_dir.as_str())];
+    match run_as_user(
+        user,
+        &pipewire_env,
+        "systemctl",
+        &[
+            "--user",
+            "try-restart",
+            "pipewire.socket",
+            "pipewire.service",
+            "wireplumber.service",
+        ],
+    ) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot start the session PipeWire");
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot start the session PipeWire");
+        }
+    }
     let env = [
         ("XDG_RUNTIME_DIR", runtime_dir.as_str()),
         ("WAYLAND_DISPLAY", display.as_str()),
