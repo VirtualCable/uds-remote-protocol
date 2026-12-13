@@ -104,6 +104,9 @@ pub struct X11Capture {
     height: u32,
     damage: u32,
     shm: Option<(u32, ShmSegment)>,
+    /// Persistent framebuffer: only the damaged regions are refreshed per
+    /// frame, so a small update never costs a full-screen SHM read.
+    frame: Vec<u8>,
     /// The first frame must be a full update: the client has no base image to
     /// apply partial damage to.
     first: bool,
@@ -171,6 +174,7 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
             height,
             damage,
             shm,
+            frame: vec![0; usize::try_from(width * height * 4).unwrap_or(0)],
             first: true,
         },
         X11Injector {
@@ -232,15 +236,20 @@ impl X11Capture {
         }
     }
 
-    /// Reads the whole root window as opaque BGRA.
-    fn read_root(&mut self) -> Result<Vec<u8>> {
-        let (width, height) = (self.width, self.height);
+    /// Reads one region of the root window into `self.frame`, fixing the
+    /// unused alpha byte.
+    fn read_region(&mut self, rect: &Rect) -> Result<()> {
+        let width = u32::try_from(rect.right - rect.left).unwrap_or(0);
+        let height = u32::try_from(rect.bottom - rect.top).unwrap_or(0);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
         let raw = if let Some((server_id, segment)) = &self.shm {
             self.conn
                 .shm_get_image(
                     self.root,
-                    0,
-                    0,
+                    i16::try_from(rect.left).unwrap_or(0),
+                    i16::try_from(rect.top).unwrap_or(0),
                     u16::try_from(width)?,
                     u16::try_from(height)?,
                     u32::MAX,
@@ -251,14 +260,14 @@ impl X11Capture {
                 .context("reading the root window over MIT-SHM")?
                 .reply()
                 .context("reading the root window over MIT-SHM")?;
-            segment.bytes().to_vec()
+            segment.bytes()[..usize::try_from(width * height * 4)?].to_vec()
         } else {
             self.conn
                 .get_image(
                     ImageFormat::Z_PIXMAP,
                     self.root,
-                    0,
-                    0,
+                    i16::try_from(rect.left).unwrap_or(0),
+                    i16::try_from(rect.top).unwrap_or(0),
                     u16::try_from(width)?,
                     u16::try_from(height)?,
                     u32::MAX,
@@ -268,13 +277,33 @@ impl X11Capture {
                 .context("reading the root window")?
                 .data
         };
-        let mut data = raw;
         // 24-bit depth over Z_PIXMAP arrives as xRGB8888: B, G, R, X per byte
         // group; make the unused byte an opaque alpha.
-        for pixel in data.as_chunks_mut::<4>().0 {
-            pixel[3] = 0xFF;
+        let stride = usize::try_from(self.width)? * 4;
+        let row = usize::try_from(width)? * 4;
+        for (y, src) in raw.as_chunks::<4>().0.chunks_exact(usize::try_from(width)?).enumerate() {
+            let offset = (usize::try_from(rect.top).unwrap_or(0) + y) * stride
+                + usize::try_from(rect.left).unwrap_or(0) * 4;
+            let dst = &mut self.frame[offset..offset + row];
+            for (pixel, src) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *pixel = [src[0], src[1], src[2], 0xFF];
+            }
         }
-        Ok(data)
+        Ok(())
+    }
+
+    /// Refreshes the framebuffer from the damaged rects and hands it over.
+    fn refresh(&mut self, rects: &[Rect]) -> Result<CapturedFrame> {
+        for rect in rects {
+            self.read_region(rect)?;
+        }
+        Ok(CapturedFrame {
+            width: self.width,
+            height: self.height,
+            stride: usize::try_from(self.width)? * 4,
+            data: self.frame.clone(),
+            dirty_rects: rects.to_vec(),
+        })
     }
 }
 
@@ -290,28 +319,15 @@ impl FrameSource for X11Capture {
             if first {
                 // No damage yet: the desktop was drawn before we subscribed,
                 // so still hand over the full root once.
-                let data = self.read_root()?;
-                return Ok(Some(CapturedFrame {
-                    width: self.width,
-                    height: self.height,
-                    stride: usize::try_from(self.width)? * 4,
-                    data,
-                    dirty_rects: vec![self.full_rect()],
-                }));
+                let full = self.full_rect();
+                return Ok(Some(self.refresh(&[full])?));
             }
             return Ok(None);
         };
         if first {
             rects = vec![self.full_rect()];
         }
-        let data = self.read_root()?;
-        Ok(Some(CapturedFrame {
-            width: self.width,
-            height: self.height,
-            stride: usize::try_from(self.width)? * 4,
-            data,
-            dirty_rects: rects,
-        }))
+        Ok(Some(self.refresh(&rects)?))
     }
 }
 
