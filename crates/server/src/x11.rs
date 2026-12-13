@@ -434,29 +434,14 @@ mod tests {
             .filter(|pixel| pixel[..3] != [0, 0, 0])
             .count();
         println!("x11 first frame: {lit} non-black pixels of {}", frame.data.len() / 4);
-        // Damage must keep flowing after the first frame: draw something on
-        // the display from outside (e.g. `xclock -update 1`) and this second
-        // frame should arrive carrying its rects.
-        let second = capture.next_frame(Duration::from_secs(10));
-        println!("x11 second frame result: {:?}", second.as_ref().map(|o| o.as_ref().map(|f| f.dirty_rects.len())));
-        let second = second.expect("reading a second frame");
-        match second {
-            Some(f) => println!("x11 second frame: {} dirty rects", f.dirty_rects.len()),
-            None => {
-                // Debug: dump whatever events do arrive for 3 s.
-                let end = Instant::now() + Duration::from_secs(3);
-                let mut n = 0u32;
-                while Instant::now() < end {
-                    if let Some(ev) = capture.conn.poll_for_event().expect("poll") {
-                        n += 1;
-                        println!("x11 raw event: {ev:?}");
-                    } else {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-                panic!("no damage event within 10 s of the first frame ({n} raw events after)");
-            }
-        }
+        // Damage must keep flowing after the first frame: moving the pointer
+        // redraws the software cursor, so the next frame carries its rects.
+        injector.pointer_move(0, 30_000, 30_000);
+        let second = capture
+            .next_frame(Duration::from_secs(10))
+            .expect("reading a second frame")
+            .expect("no damage event within 10 s of the first frame");
+        println!("x11 second frame: {} dirty rects", second.dirty_rects.len());
         injector.key(true, 0x1E, false);
         injector.key(false, 0x1E, false);
         println!("x11 screen {width}x{height}, first frame ok");
