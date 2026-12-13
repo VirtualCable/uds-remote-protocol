@@ -96,9 +96,9 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
     }
 }
 
-delegate_noop!(State: ZkdeScreencastUnstableV1);
-delegate_noop!(State: WlOutput);
-delegate_noop!(State: OrgKdeKwinFakeInput);
+delegate_noop!(State: ignore ZkdeScreencastUnstableV1);
+delegate_noop!(State: ignore WlOutput);
+delegate_noop!(State: ignore OrgKdeKwinFakeInput);
 
 /// Keeps the Wayland connection that drives the stream dispatched; dropping it
 /// closes the stream and joins the dispatch thread.

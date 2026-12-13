@@ -325,6 +325,9 @@ impl UserSession {
         // reads that directory as root.
         let runtime_dir = PathBuf::from(format!("/run/user/{}", account.uid));
         check_runtime_dir(&runtime_dir, account.uid)?;
+        if request.desktop == Desktop::Kde {
+            ensure_pipewire(&account, &runtime_dir);
+        }
         let before = wayland_sockets(&runtime_dir)?;
         let (bus, bus_address) = if request.session_bus {
             let socket_name = format!("{SESSION_BUS_SOCKET}-{marker}");
@@ -859,6 +862,44 @@ fn session_marker() -> String {
 }
 
 /// Ends the session: the compositor first, then every process of the session.
+/// KWin's screencast and the session agent both talk to the user's PipeWire
+/// daemon, and nothing starts it in a headless session (on a desktop, login
+/// does). Bring it up before the compositor, which connects on startup.
+/// Best-effort: a failure here only means the stream will not come up.
+fn ensure_pipewire(account: &Account, runtime_dir: &Path) {
+    let start = (|| {
+        let identity = account.identity()?;
+        let mut command = Command::new("systemctl");
+        command
+            .args([
+                "--user",
+                "try-restart",
+                "pipewire.socket",
+                "pipewire.service",
+                "wireplumber.service",
+            ])
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env("HOME", &account.home)
+            .env("USER", account.name.to_str().unwrap_or_default())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: same pattern as the compositor spawn above.
+        unsafe {
+            command.pre_exec(move || identity.become_user());
+        }
+        command
+            .status()
+            .context("cannot run systemctl --user for the session PipeWire")
+    })();
+    match start {
+        Ok(status) if status.success() => {}
+        Ok(status) => warn!(user = account.uid, %status, "the session PipeWire did not start"),
+        Err(err) => warn!(user = account.uid, error = %format!("{err:#}"), "the session PipeWire did not start"),
+    }
+}
+
 fn end_session(compositor: &mut Child, marker: &str) {
     stop_compositor(compositor);
     end_marked(marker);
