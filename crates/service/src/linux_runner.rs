@@ -102,6 +102,9 @@ struct Runner {
     compositor: PathBuf,
     compositor_config: Option<PathBuf>,
     server: PathBuf,
+    /// `[quality]` section in compact wire form for the session agent
+    /// (empty string was a bug: the section never left the runner).
+    quality: String,
 }
 
 /// Account the session runs as, taken from its compositor's runtime directory.
@@ -223,11 +226,21 @@ enum DesktopRequest {
 
 /// Maps a ticket desktop name to its request. Unknown names are not an
 /// error here: the resolver falls back to the configured default.
+///
+/// KDE note (lab-measured, 2026-12): `kde` (Plasma Wayland) is only servable
+/// with a real or virtualized GPU. KWin delivers screencast frames through a
+/// GL readback (`glGetnTexImage`) of the full output per frame; under a
+/// software renderer (llvmpipe) that alone pins kwin_wayland above one core
+/// and the session degrades to ~3 fps. There is no userspace workaround —
+/// SHM buffers move the same readback, not remove it. For software-rendered
+/// guests (typical VDI without vGPU) the KDE path is `kde-x11`: the Xvfb +
+/// DAMAGE capture costs nothing measurable and the session is fully usable.
 fn parse_desktop_request(value: &str) -> Option<DesktopRequest> {
     Some(match value {
         "gnome" => DesktopRequest::Gnome,
         "kde" => DesktopRequest::Kde,
         "xfce" => DesktopRequest::X11(Some("startxfce4")),
+        "kde-x11" => DesktopRequest::X11(Some("startplasma-x11")),
         "mate" => DesktopRequest::X11(Some("mate-session")),
         "lxde" => DesktopRequest::X11(Some("startlxde")),
         "x11" => DesktopRequest::X11(None),
@@ -529,8 +542,9 @@ fn start_kde_desktop(account: &Account, marker: &str) {
 }
 
 /// X desktops served, in preference order: (session program, XDG desktop name).
-const X11_SESSIONS: [(&str, &str); 3] = [
+const X11_SESSIONS: [(&str, &str); 4] = [
     ("startxfce4", "XFCE"),
+    ("startplasma-x11", "KDE"),
     ("mate-session", "MATE"),
     ("startlxde", "LXDE"),
 ];
@@ -638,6 +652,7 @@ fn load_runner(options: Options) -> Result<Runner> {
             .unwrap_or_else(|| PathBuf::from(desktop.default_compositor())),
         compositor_config: options.compositor_config,
         server: options.server,
+        quality: config.quality.to_wire(),
     })
 }
 
@@ -813,7 +828,7 @@ fn serve_connection(
         stats_csv: String::new(),
         cam_sink: String::new(),
         mic_sink: String::new(),
-        quality: String::new(),
+        quality: runner.quality.clone(),
         encoder: String::new(),
         secure_event: String::new(),
         fixed_resolution,

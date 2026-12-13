@@ -239,7 +239,17 @@ impl Desktop {
                 "--wayland-display",
                 socket.unwrap_or(GNOME_SOCKET_PREFIX),
             ],
-            (Self::Kde, _) => vec!["--virtual", "-s", socket.unwrap_or(KWIN_SOCKET_PREFIX)],
+            // --virtual alone defaults the headless output to 1024x768; pin
+            // the same 1920x1080 the X11 path uses so the aspect matches.
+            (Self::Kde, _) => vec![
+                "--virtual",
+                "--width",
+                "1920",
+                "--height",
+                "1080",
+                "-s",
+                socket.unwrap_or(KWIN_SOCKET_PREFIX),
+            ],
             // For X11 `socket` carries the display name (":99"); DAMAGE, XTEST
             // and MIT-SHM are static Xvfb extensions, always on.
             (Self::X11, _) => vec![

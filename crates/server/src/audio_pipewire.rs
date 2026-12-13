@@ -64,6 +64,10 @@ pub struct PipeWireLoopbackSource {
     /// Ring depth measured at the last [`Self::take_frame`], in milliseconds;
     /// read by `capture_delay_ms` so packets are stamped at capture time.
     last_depth_ms: u32,
+    /// Constant pipeline latency the ring cannot see (app buffer → sound
+    /// server → monitor), subtracted along with the backlog; see
+    /// `QualityConfig::audio_extra_delay_ms`.
+    extra_delay_ms: u32,
     pushed_bytes: Arc<AtomicU64>,
     primed: bool,
     underrun_samples: u64,
@@ -127,6 +131,7 @@ impl PipeWireLoopbackSource {
             ring: Arc::new(Mutex::new(CaptureRing::new(samples_per_ms * RING_MS))),
             samples_per_ms,
             last_depth_ms: 0,
+            extra_delay_ms: 0,
             pushed_bytes: Arc::new(AtomicU64::new(0)),
             capturing: Arc::new(AtomicBool::new(true)),
             prime_samples: samples_per_ms * PRIME_MS,
@@ -137,6 +142,14 @@ impl PipeWireLoopbackSource {
             last_report: Instant::now(),
             _worker: None,
         })
+    }
+
+    /// Sets the constant pipeline-latency compensation (see
+    /// `QualityConfig::audio_extra_delay_ms`).
+    #[must_use]
+    pub fn with_extra_delay_ms(mut self, ms: u32) -> Self {
+        self.extra_delay_ms = ms;
+        self
     }
 
     /// Counts the silence emitted for `missing` samples. Only starvation after
@@ -208,7 +221,7 @@ impl AudioSource for PipeWireLoopbackSource {
     }
 
     fn capture_delay_ms(&self) -> u32 {
-        self.last_depth_ms
+        self.last_depth_ms.saturating_add(self.extra_delay_ms)
     }
 
     fn captured_bytes(&self) -> u64 {
