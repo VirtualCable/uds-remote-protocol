@@ -495,6 +495,66 @@ fn apply_system_keyboard_layout(user: &str, bus_address: &str, names: &keymap::X
     }
 }
 
+/// Plasma applies its own keyboard configuration (kxkbrc) on startup, over
+/// any setxkbmap, and without one it falls back to "us". The system layout is
+/// written there before the session starts unless the user chose a layout.
+fn apply_system_keyboard_layout_to_plasma(user: &str) {
+    let kxkbrc = ["--file", "kxkbrc", "--group", "Layout", "--key"];
+    let current = run_as_user(
+        user,
+        &[],
+        "kreadconfig6",
+        &[&kxkbrc[..], &["LayoutList"]].concat(),
+    );
+    match current {
+        Ok(out) if out.status.success() && out.stdout.trim_ascii().is_empty() => {}
+        Ok(out) if out.status.success() => return,
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot read the Plasma keyboard layout");
+            return;
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot read the Plasma keyboard layout");
+            return;
+        }
+    }
+    for (key, value) in plasma_layout_entries(&keymap::system_names()) {
+        let args = [&kxkbrc[..], &[key, value.as_str()]].concat();
+        match run_as_user(user, &[], "kwriteconfig6", &args) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot set the Plasma keyboard layout");
+                return;
+            }
+            Err(err) => {
+                warn!(user, error = %format!("{err:#}"), "cannot set the Plasma keyboard layout");
+                return;
+            }
+        }
+    }
+    info!(
+        user,
+        "Plasma keyboard layout set from the system configuration"
+    );
+}
+
+/// kxkbrc `[Layout]` entries that select the system's XKB names.
+fn plasma_layout_entries(names: &keymap::XkbNames) -> Vec<(&'static str, String)> {
+    let mut entries = vec![
+        ("Use", "true".to_string()),
+        ("Model", names.model.clone()),
+        ("LayoutList", names.layout.clone()),
+    ];
+    if !names.variant.is_empty() {
+        entries.push(("VariantList", names.variant.clone()));
+    }
+    if !names.options.is_empty() {
+        entries.push(("ResetOldOptions", "true".to_string()));
+        entries.push(("Options", names.options.clone()));
+    }
+    entries
+}
+
 /// Desktop environment of a KWin session: KWin is only the compositor, so the
 /// shell (plasmashell) and the session services (kded6) are spawned here,
 /// inside the session — its Wayland socket, its private bus and the session
@@ -587,6 +647,9 @@ fn start_x11_desktop(
         ("LANG", "C.UTF-8"),
         (SESSION_MARKER, marker),
     ];
+    if program == "startplasma-x11" {
+        apply_system_keyboard_layout_to_plasma(user);
+    }
     match spawn_as_user(user, &env, program, &[]) {
         Ok(child) => {
             reap_when_done(child);
@@ -1372,6 +1435,47 @@ mod desktop_request_tests {
     #[test]
     fn an_unknown_ticket_desktop_is_left_to_the_configured_default() {
         assert!(parse_desktop_request("noexiste").is_none());
+    }
+}
+
+#[cfg(test)]
+mod plasma_layout_tests {
+    use super::plasma_layout_entries;
+    use server::wayland::keymap::XkbNames;
+
+    fn names(variant: &str, options: &str) -> XkbNames {
+        XkbNames {
+            rules: "evdev".to_string(),
+            model: "pc105".to_string(),
+            layout: "es".to_string(),
+            variant: variant.to_string(),
+            options: options.to_string(),
+        }
+    }
+
+    fn entry<'a>(entries: &'a [(&str, String)], key: &str) -> Option<&'a str> {
+        entries
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn the_system_layout_is_enabled_in_plasma() {
+        let entries = plasma_layout_entries(&names("", ""));
+        assert_eq!(entry(&entries, "Use"), Some("true"));
+        assert_eq!(entry(&entries, "Model"), Some("pc105"));
+        assert_eq!(entry(&entries, "LayoutList"), Some("es"));
+        assert_eq!(entry(&entries, "VariantList"), None);
+        assert_eq!(entry(&entries, "Options"), None);
+    }
+
+    #[test]
+    fn variant_and_options_follow_the_layout() {
+        let entries = plasma_layout_entries(&names("cat", "compose:ralt"));
+        assert_eq!(entry(&entries, "VariantList"), Some("cat"));
+        assert_eq!(entry(&entries, "ResetOldOptions"), Some("true"));
+        assert_eq!(entry(&entries, "Options"), Some("compose:ralt"));
     }
 }
 
