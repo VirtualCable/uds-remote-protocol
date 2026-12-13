@@ -131,6 +131,12 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
         .context("the X server has no MIT-SHM extension")?;
     conn.extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
         .context("the X server has no XTEST extension")?;
+    // DAMAGE rejects every request with BadRequest until the client
+    // negotiates a version first.
+    conn.damage_query_version(1, 1)
+        .context("cannot negotiate the XDamage version")?
+        .reply()
+        .context("negotiating the XDamage version")?;
     let damage = conn
         .generate_id()
         .context("cannot allocate a damage object id")?;
