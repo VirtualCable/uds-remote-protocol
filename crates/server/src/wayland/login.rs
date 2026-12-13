@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// PAM service whose stack already has password auth and pam_systemd.
 const PAM_SERVICE: &str = "login";
@@ -360,6 +360,7 @@ impl UserSession {
         check_runtime_dir(&runtime_dir, account.uid)?;
         if matches!(request.desktop, Desktop::Kde | Desktop::X11) {
             ensure_pipewire(&account, &runtime_dir);
+            ensure_audio_sink(&account, &runtime_dir);
         }
         let before = wayland_sockets(&runtime_dir)?;
         let (bus, bus_address) = if request.session_bus {
@@ -909,6 +910,8 @@ fn ensure_pipewire(account: &Account, runtime_dir: &Path) {
                 "try-restart",
                 "pipewire.socket",
                 "pipewire.service",
+                "pipewire-pulse.socket",
+                "pipewire-pulse.service",
                 "wireplumber.service",
             ])
             .env_clear()
@@ -930,6 +933,64 @@ fn ensure_pipewire(account: &Account, runtime_dir: &Path) {
         Ok(status) if status.success() => {}
         Ok(status) => warn!(user = account.uid, %status, "the session PipeWire did not start"),
         Err(err) => warn!(user = account.uid, error = %format!("{err:#}"), "the session PipeWire did not start"),
+    }
+}
+
+/// Runs `program` as the session user with the runtime dir set and returns
+/// its output. Best-effort helper for session plumbing; callers decide how
+/// much of a failure matters.
+fn run_user_command(account: &Account, runtime_dir: &Path, program: &str, args: &[&str]) -> Result<std::process::Output> {
+    let identity = account.identity()?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("HOME", &account.home)
+        .env("USER", account.name.to_str().unwrap_or_default())
+        .stdin(Stdio::null());
+    // SAFETY: same pattern as the compositor spawn above.
+    unsafe {
+        command.pre_exec(move || identity.become_user());
+    }
+    command
+        .output()
+        .with_context(|| format!("cannot run {program} as the session user"))
+}
+
+/// A headless host has no audio hardware, so there is no sink whose monitor
+/// the agent could capture and no default endpoint for the desktop apps.
+/// Create a null sink then; a host with real devices is left untouched.
+/// Best-effort: a failure here only means the session has no audio.
+fn ensure_audio_sink(account: &Account, runtime_dir: &Path) {
+    const SINK: &str = "udsrp_session";
+    let listed = run_user_command(account, runtime_dir, "pactl", &["list", "sinks", "short"]);
+    match listed {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => return,
+        Ok(_) => {}
+        Err(err) => {
+            warn!(user = account.uid, error = %format!("{err:#}"), "cannot list the session sinks");
+            return;
+        }
+    }
+    let created = run_user_command(
+        account,
+        runtime_dir,
+        "pactl",
+        &[
+            "load-module",
+            "module-null-sink",
+            &format!("sink_name={SINK}"),
+            "sink_properties=device.description='UDS Remote Session'",
+        ],
+    );
+    match created {
+        Ok(output) if output.status.success() => {
+            let _ = run_user_command(account, runtime_dir, "pactl", &["set-default-sink", SINK]);
+            info!(user = account.uid, "session audio sink created ({SINK})");
+        }
+        Ok(output) => warn!(user = account.uid, status = %output.status, "the session audio sink was not created"),
+        Err(err) => warn!(user = account.uid, error = %format!("{err:#}"), "the session audio sink was not created"),
     }
 }
 
