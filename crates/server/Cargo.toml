@@ -25,7 +25,7 @@ ladder = ["codec/codec-ladder"]
 opus = ["codec/codec-opus"]
 # Linux Wayland backend: screen capture (xdg-desktop-portal ScreenCast over
 # PipeWire) and input injection (RemoteDesktop portal). Linux-only deps below.
-wayland = ["dep:ashpd", "dep:pipewire", "dep:zbus", "dep:futures-util"]
+wayland = ["dep:ashpd", "dep:pipewire", "dep:zbus", "dep:futures-util", "dep:libc"]
 # Real login into a headless wlroots compositor (PAM + logind), with screen
 # capture and input through the compositor's own protocols: no portal, no
 # consent dialog. Implies `wayland` for the shared keymap/pixel helpers.
@@ -33,6 +33,7 @@ wayland-headless = [
     "wayland",
     "dep:libc",
     "dep:wayland-client",
+    "dep:wayland-protocols",
     "dep:wayland-protocols-misc",
     "dep:wayland-protocols-plasma",
     "dep:wayland-protocols-wlr",
@@ -66,6 +67,9 @@ zbus = { version = "6.0.0", default-features = false, features = ["proxy", "toki
 futures-util = { version = "0.3", optional = true }
 libc = { version = "0.2", optional = true }
 wayland-client = { version = "0.31", optional = true }
+# staging carries ext-data-control-v1; older Mutter releases use the private
+# RemoteDesktop D-Bus API, and KWin/wlroots also accept wlr-data-control.
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"], optional = true }
 wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-plasma = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }

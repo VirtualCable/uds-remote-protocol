@@ -7,9 +7,10 @@
 //! Clipboard bridge with the OS (M8): reports local clipboard changes and
 //! applies remote ones. The session core stays portable — the Windows
 //! backend (message-only window + `AddClipboardFormatListener`) lives behind
-//! the `windows-capture` feature, the X11 one (XFIXES selection tracking on
-//! the session `DISPLAY`) behind `x11`; elsewhere [`spawn`] returns `None`
-//! and the channel stays silent.
+//! the `windows-capture` feature; on Linux, Wayland uses data-control where
+//! available and Mutter's RemoteDesktop D-Bus API on GNOME versions without
+//! it, while X11 uses XFIXES selection tracking; elsewhere [`spawn`] returns
+//! `None` and the channel stays silent.
 //!
 //! Anti-echo: setting the clipboard fires the same update notification we
 //! listen to, so the backend remembers the last text it set itself and
@@ -63,21 +64,36 @@ pub fn spawn() -> Option<ClipboardBridge> {
     windows_impl::spawn()
 }
 
-/// Spawns the X11 backend on the session `DISPLAY`; Wayland sessions have
-/// none, so their clipboard stays inert.
-#[cfg(all(target_os = "linux", feature = "x11"))]
+/// Spawns the Linux backend for the session's display server: Wayland tries
+/// data-control first and falls back to Mutter's D-Bus API; X11 uses XFIXES.
+/// A session agent gets exactly one of the two display variables (see the
+/// runner's `agent_command`).
+#[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
 #[must_use]
 pub fn spawn() -> Option<ClipboardBridge> {
-    let display = std::env::var("DISPLAY")
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) {
+        #[cfg(feature = "wayland-headless")]
+        if let Some(bridge) = wayland_impl::spawn() {
+            return Some(bridge);
+        }
+        #[cfg(feature = "wayland")]
+        return mutter_impl::spawn();
+    }
+    #[cfg(feature = "x11")]
+    if let Some(display) = std::env::var("DISPLAY")
         .ok()
-        .filter(|display| !display.is_empty())?;
-    x11_impl::spawn(&display)
+        .filter(|display| !display.is_empty())
+    {
+        return x11_impl::spawn(&display);
+    }
+    None
 }
 
 /// Spawns the platform clipboard backend (no backend on this platform).
 #[cfg(not(any(
     all(windows, feature = "windows-capture"),
-    all(target_os = "linux", feature = "x11")
+    all(target_os = "linux", feature = "x11"),
+    all(target_os = "linux", feature = "wayland")
 )))]
 #[must_use]
 pub fn spawn() -> Option<ClipboardBridge> {
@@ -354,3 +370,9 @@ mod windows_impl {
 
 #[cfg(all(target_os = "linux", feature = "x11"))]
 mod x11_impl;
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod mutter_impl;
+
+#[cfg(all(target_os = "linux", feature = "wayland-headless"))]
+mod wayland_impl;
