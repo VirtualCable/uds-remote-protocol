@@ -1622,6 +1622,9 @@ mod reap_tests {
 
     use super::reap_when_done;
 
+    /// Covers the reaper alone: the calls in `start_kde_desktop` and
+    /// `start_x11_desktop` spawn real desktops as the session user, so dropping
+    /// one of them is not caught here.
     #[test]
     fn a_finished_session_component_leaves_no_zombie() {
         let child = Command::new("true").spawn().expect("spawn");
