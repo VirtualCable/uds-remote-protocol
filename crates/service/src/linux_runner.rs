@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ use crate::broker::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const PLASMA_CONFIG_DEADLINE_SECS: &str = "5";
 /// Descriptor the session agent reads its connected socket from.
 const SOCKET_FD: libc::c_int = 3;
 /// Storage spool of a session, under the runtime directory of its account and
@@ -495,6 +496,81 @@ fn apply_system_keyboard_layout(user: &str, bus_address: &str, names: &keymap::X
     }
 }
 
+/// Plasma applies its own keyboard configuration (kxkbrc) on startup, over
+/// any setxkbmap, and without one it falls back to "us". The configured
+/// layout is written there before the session starts unless the user chose a
+/// layout. Plasma 6 only: without kreadconfig6 the read fails, a warning is
+/// logged and the session stays on "us".
+fn apply_system_keyboard_layout_to_plasma(user: &str, names: &keymap::XkbNames) {
+    configure_plasma_layout(user, names, |tool, args| {
+        run_as_user(user, &[], "timeout", &deadline_args(tool, args))
+    });
+}
+
+/// The runner accepts one connection at a time: a kconfig tool that hangs
+/// would hold every later session, so each call runs under coreutils
+/// `timeout`, killed if it ignores the TERM.
+fn deadline_args<'a>(tool: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+    [&["-k", "1", PLASMA_CONFIG_DEADLINE_SECS, tool][..], args].concat()
+}
+
+fn configure_plasma_layout(
+    user: &str,
+    names: &keymap::XkbNames,
+    mut run: impl FnMut(&str, &[&str]) -> Result<Output>,
+) {
+    let kxkbrc = ["--file", "kxkbrc", "--group", "Layout", "--key"];
+    match run("kreadconfig6", &[&kxkbrc[..], &["LayoutList"]].concat()) {
+        Ok(out) if out.status.success() && out.stdout.trim_ascii().is_empty() => {}
+        Ok(out) if out.status.success() => return,
+        Ok(out) => {
+            warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot read the Plasma keyboard layout");
+            return;
+        }
+        Err(err) => {
+            warn!(user, error = %format!("{err:#}"), "cannot read the Plasma keyboard layout");
+            return;
+        }
+    }
+    for (key, value) in plasma_layout_entries(names) {
+        let args = [&kxkbrc[..], &[key, value.as_str()]].concat();
+        match run("kwriteconfig6", &args) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot set the Plasma keyboard layout");
+                return;
+            }
+            Err(err) => {
+                warn!(user, error = %format!("{err:#}"), "cannot set the Plasma keyboard layout");
+                return;
+            }
+        }
+    }
+    info!(
+        user,
+        "Plasma keyboard layout set from the system configuration"
+    );
+}
+
+/// kxkbrc `[Layout]` entries that select the system's XKB names.
+/// `LayoutList` goes last: it is what the guard reads, so a write that stops
+/// halfway leaves it empty and the next session repairs the file.
+fn plasma_layout_entries(names: &keymap::XkbNames) -> Vec<(&'static str, String)> {
+    let mut entries = vec![
+        ("Use", "true".to_string()),
+        ("Model", names.model.clone()),
+    ];
+    if !names.variant.is_empty() {
+        entries.push(("VariantList", names.variant.clone()));
+    }
+    if !names.options.is_empty() {
+        entries.push(("ResetOldOptions", "true".to_string()));
+        entries.push(("Options", names.options.clone()));
+    }
+    entries.push(("LayoutList", names.layout.clone()));
+    entries
+}
+
 /// Desktop environment of a KWin session: KWin is only the compositor, so the
 /// shell (plasmashell) and the session services (kded6) are spawned here,
 /// inside the session — its Wayland socket, its private bus and the session
@@ -587,6 +663,9 @@ fn start_x11_desktop(
         ("LANG", "C.UTF-8"),
         (SESSION_MARKER, marker),
     ];
+    if program == "startplasma-x11" {
+        apply_system_keyboard_layout_to_plasma(user, names);
+    }
     match spawn_as_user(user, &env, program, &[]) {
         Ok(child) => {
             reap_when_done(child);
@@ -1372,6 +1451,113 @@ mod desktop_request_tests {
     #[test]
     fn an_unknown_ticket_desktop_is_left_to_the_configured_default() {
         assert!(parse_desktop_request("noexiste").is_none());
+    }
+}
+
+#[cfg(test)]
+mod plasma_layout_tests {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, ExitStatus, Output};
+    use std::time::{Duration, Instant};
+
+    use super::{configure_plasma_layout, deadline_args, plasma_layout_entries};
+    use server::wayland::keymap::XkbNames;
+
+    fn names(variant: &str, options: &str) -> XkbNames {
+        XkbNames {
+            rules: "evdev".to_string(),
+            model: "pc105".to_string(),
+            layout: "es".to_string(),
+            variant: variant.to_string(),
+            options: options.to_string(),
+        }
+    }
+
+    fn entry<'a>(entries: &'a [(&str, String)], key: &str) -> Option<&'a str> {
+        entries
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn the_system_layout_is_enabled_in_plasma() {
+        let entries = plasma_layout_entries(&names("", ""));
+        assert_eq!(entry(&entries, "Use"), Some("true"));
+        assert_eq!(entry(&entries, "Model"), Some("pc105"));
+        assert_eq!(entry(&entries, "LayoutList"), Some("es"));
+        assert_eq!(entry(&entries, "VariantList"), None);
+        assert_eq!(entry(&entries, "ResetOldOptions"), None);
+        assert_eq!(entry(&entries, "Options"), None);
+    }
+
+    #[test]
+    fn the_layout_list_is_written_last() {
+        for entries in [
+            plasma_layout_entries(&names("", "")),
+            plasma_layout_entries(&names("cat", "compose:ralt")),
+        ] {
+            assert_eq!(entries.last().map(|(key, _)| *key), Some("LayoutList"));
+        }
+    }
+
+    #[test]
+    fn variant_and_options_follow_the_layout() {
+        let entries = plasma_layout_entries(&names("cat", "compose:ralt"));
+        assert_eq!(entry(&entries, "VariantList"), Some("cat"));
+        assert_eq!(entry(&entries, "ResetOldOptions"), Some("true"));
+        assert_eq!(entry(&entries, "Options"), Some("compose:ralt"));
+    }
+
+    fn output(exit_code: i32, stdout: &str) -> Output {
+        Output {
+            status: ExitStatus::from_raw(exit_code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    /// Runs the decision against a profile whose kxkbrc `LayoutList` reads
+    /// `current`; the write whose key is `failing_key` fails. Returns the keys
+    /// written, in order.
+    fn written_keys(current: &str, failing_key: Option<&str>) -> Vec<String> {
+        let mut written = Vec::new();
+        configure_plasma_layout("someone", &names("", ""), |tool, args| {
+            if tool == "kreadconfig6" {
+                return Ok(output(0, current));
+            }
+            let key = args[args.len() - 2].to_string();
+            let failed = Some(key.as_str()) == failing_key;
+            written.push(key);
+            Ok(output(i32::from(failed), ""))
+        });
+        written
+    }
+
+    #[test]
+    fn an_empty_profile_gets_the_system_layout() {
+        assert_eq!(written_keys("\n", None), ["Use", "Model", "LayoutList"]);
+    }
+
+    #[test]
+    fn a_layout_the_user_chose_is_kept() {
+        assert_eq!(written_keys("us\n", None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_write_stops_before_the_layout_list() {
+        assert_eq!(written_keys("", Some("Model")), ["Use", "Model"]);
+    }
+
+    #[test]
+    fn a_hung_kconfig_tool_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let status = Command::new("timeout")
+            .args(deadline_args("sleep", &["60"]))
+            .status()
+            .expect("coreutils timeout");
+        assert_eq!(status.code(), Some(124));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }
 
