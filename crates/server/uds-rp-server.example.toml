@@ -45,9 +45,12 @@ clipboard = true
 storage = false
 smartcard = false
 
-# Desktop the session asks for (Linux only): "gnome", "kde", "xfce",
-# "mate", "lxde" or "auto". Unknown or unavailable values fall back to the
-# runner's --desktop default; absent = the runner decides.
+# Desktop the session asks for (Linux only): "gnome", "kde", "kde-x11",
+# "xfce", "mate", "lxde", "x11" (any installed X desktop) or "auto". An X
+# desktop that is not installed falls back to the first installed one (XFCE,
+# KDE, MATE, LXDE); unknown values, or a desktop the host cannot serve at
+# all, fall back to the runner's --desktop default; absent = the runner
+# decides. Read by udsrp-service (standalone provider), not by the server.
 # desktop = "auto"
 
 # [limits] — hardening caps against untrusted clients (top-level, like
