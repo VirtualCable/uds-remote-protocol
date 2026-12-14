@@ -2,12 +2,14 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+//          Janier Rodríguez, jrodriguez at virtualcable dot es
 
 //! Clipboard bridge with the OS (M8): reports local clipboard changes and
 //! applies remote ones. The session core stays portable — the Windows
 //! backend (message-only window + `AddClipboardFormatListener`) lives behind
-//! the `windows-capture` feature; elsewhere [`spawn`] returns `None` and the
-//! channel stays silent.
+//! the `windows-capture` feature, the X11 one (XFIXES selection tracking on
+//! the session `DISPLAY`) behind `x11`; elsewhere [`spawn`] returns `None`
+//! and the channel stays silent.
 //!
 //! Anti-echo: setting the clipboard fires the same update notification we
 //! listen to, so the backend remembers the last text it set itself and
@@ -61,8 +63,22 @@ pub fn spawn() -> Option<ClipboardBridge> {
     windows_impl::spawn()
 }
 
+/// Spawns the X11 backend on the session `DISPLAY`; Wayland sessions have
+/// none, so their clipboard stays inert.
+#[cfg(all(target_os = "linux", feature = "x11"))]
+#[must_use]
+pub fn spawn() -> Option<ClipboardBridge> {
+    let display = std::env::var("DISPLAY")
+        .ok()
+        .filter(|display| !display.is_empty())?;
+    x11_impl::spawn(&display)
+}
+
 /// Spawns the platform clipboard backend (no backend on this platform).
-#[cfg(not(all(windows, feature = "windows-capture")))]
+#[cfg(not(any(
+    all(windows, feature = "windows-capture"),
+    all(target_os = "linux", feature = "x11")
+)))]
 #[must_use]
 pub fn spawn() -> Option<ClipboardBridge> {
     None
@@ -335,3 +351,6 @@ mod windows_impl {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "x11"))]
+mod x11_impl;
