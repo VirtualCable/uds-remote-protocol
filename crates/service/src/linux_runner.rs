@@ -497,12 +497,12 @@ fn apply_system_keyboard_layout(user: &str, bus_address: &str, names: &keymap::X
 }
 
 /// Plasma applies its own keyboard configuration (kxkbrc) on startup, over
-/// any setxkbmap, and without one it falls back to "us". The system layout is
-/// written there before the session starts unless the user chose a layout.
-/// Plasma 6 only: without kreadconfig6 the read fails, a warning is logged and
-/// the session stays on "us".
-fn apply_system_keyboard_layout_to_plasma(user: &str) {
-    configure_plasma_layout(user, &keymap::system_names(), |tool, args| {
+/// any setxkbmap, and without one it falls back to "us". The configured
+/// layout is written there before the session starts unless the user chose a
+/// layout. Plasma 6 only: without kreadconfig6 the read fails, a warning is
+/// logged and the session stays on "us".
+fn apply_system_keyboard_layout_to_plasma(user: &str, names: &keymap::XkbNames) {
+    configure_plasma_layout(user, names, |tool, args| {
         run_as_user(user, &[], "timeout", &deadline_args(tool, args))
     });
 }
@@ -664,7 +664,7 @@ fn start_x11_desktop(
         (SESSION_MARKER, marker),
     ];
     if program == "startplasma-x11" {
-        apply_system_keyboard_layout_to_plasma(user);
+        apply_system_keyboard_layout_to_plasma(user, names);
     }
     match spawn_as_user(user, &env, program, &[]) {
         Ok(child) => {
