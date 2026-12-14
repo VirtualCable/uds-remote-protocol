@@ -41,15 +41,15 @@ client = { path = "crates/client" }
 channels = { path = "crates/channels" }
 
 # Common external dependencies
-tokio = { version = "1.53", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 async-trait = "0.1"
 thiserror = "2.0"
 anyhow = "1"
-libloading = "0.8"
+libloading = "0.9"
 tracing = "0.1"
 pcsc = "2.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-getrandom = "0.3"
+getrandom = "0.4"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
@@ -77,8 +77,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
-turbojpeg = "1.5"
-opus = "0.3"
+turbojpeg = "1.6"
+opus = "0.4"
 cpal = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
