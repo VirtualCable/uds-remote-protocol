@@ -539,11 +539,12 @@ fn apply_system_keyboard_layout_to_plasma(user: &str) {
 }
 
 /// kxkbrc `[Layout]` entries that select the system's XKB names.
+/// `LayoutList` goes last: it is what the guard reads, so a write that stops
+/// halfway leaves it empty and the next session repairs the file.
 fn plasma_layout_entries(names: &keymap::XkbNames) -> Vec<(&'static str, String)> {
     let mut entries = vec![
         ("Use", "true".to_string()),
         ("Model", names.model.clone()),
-        ("LayoutList", names.layout.clone()),
     ];
     if !names.variant.is_empty() {
         entries.push(("VariantList", names.variant.clone()));
@@ -552,6 +553,7 @@ fn plasma_layout_entries(names: &keymap::XkbNames) -> Vec<(&'static str, String)
         entries.push(("ResetOldOptions", "true".to_string()));
         entries.push(("Options", names.options.clone()));
     }
+    entries.push(("LayoutList", names.layout.clone()));
     entries
 }
 
@@ -1467,7 +1469,18 @@ mod plasma_layout_tests {
         assert_eq!(entry(&entries, "Model"), Some("pc105"));
         assert_eq!(entry(&entries, "LayoutList"), Some("es"));
         assert_eq!(entry(&entries, "VariantList"), None);
+        assert_eq!(entry(&entries, "ResetOldOptions"), None);
         assert_eq!(entry(&entries, "Options"), None);
+    }
+
+    #[test]
+    fn the_layout_list_is_written_last() {
+        for entries in [
+            plasma_layout_entries(&names("", "")),
+            plasma_layout_entries(&names("cat", "compose:ralt")),
+        ] {
+            assert_eq!(entries.last().map(|(key, _)| *key), Some("LayoutList"));
+        }
     }
 
     #[test]
