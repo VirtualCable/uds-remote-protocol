@@ -1649,4 +1649,39 @@ mod tests {
         let args = super::Desktop::X11.compositor_args(None, Some(":99"));
         assert!(args.contains(&"-noreset"));
     }
+
+    #[test]
+    #[ignore = "requires Xvfb and setxkbmap"]
+    fn a_layout_survives_its_client_leaving() {
+        let display = ":93";
+        let mut xvfb = Command::new("Xvfb")
+            .args(super::Desktop::X11.compositor_args(None, Some(display)))
+            .spawn()
+            .expect("Xvfb");
+        let socket = std::path::Path::new("/tmp/.X11-unix/X93");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let setxkbmap = |args: &[&str]| {
+            Command::new("setxkbmap")
+                .args(["-display", display])
+                .args(args)
+                .output()
+                .expect("setxkbmap")
+        };
+        let applied = setxkbmap(&["-layout", "es"]);
+        thread::sleep(Duration::from_millis(500));
+        let query = setxkbmap(&["-query"]);
+        let _ = xvfb.kill();
+        let _ = xvfb.wait();
+        assert!(applied.status.success());
+        let layout = String::from_utf8_lossy(&query.stdout).into_owned();
+        assert!(
+            layout
+                .lines()
+                .any(|line| line.starts_with("layout:") && line.ends_with(" es")),
+            "{layout}"
+        );
+    }
 }
