@@ -50,7 +50,7 @@ smartcard = false
 # desktop that is not installed falls back to the first installed one (XFCE,
 # KDE, MATE, LXDE); unknown values, or a desktop the host cannot serve at
 # all, fall back to the runner's --desktop default; absent = the runner
-# decides.
+# decides. Read by udsrp-service (standalone provider), not by the server.
 # desktop = "auto"
 
 # [limits] — hardening caps against untrusted clients (top-level, like
