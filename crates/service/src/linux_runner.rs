@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -498,15 +498,21 @@ fn apply_system_keyboard_layout(user: &str, bus_address: &str, names: &keymap::X
 /// Plasma applies its own keyboard configuration (kxkbrc) on startup, over
 /// any setxkbmap, and without one it falls back to "us". The system layout is
 /// written there before the session starts unless the user chose a layout.
+/// Plasma 6 only: without kreadconfig6 the read fails, a warning is logged and
+/// the session stays on "us".
 fn apply_system_keyboard_layout_to_plasma(user: &str) {
+    configure_plasma_layout(user, &keymap::system_names(), |tool, args| {
+        run_as_user(user, &[], tool, args)
+    });
+}
+
+fn configure_plasma_layout(
+    user: &str,
+    names: &keymap::XkbNames,
+    mut run: impl FnMut(&str, &[&str]) -> Result<Output>,
+) {
     let kxkbrc = ["--file", "kxkbrc", "--group", "Layout", "--key"];
-    let current = run_as_user(
-        user,
-        &[],
-        "kreadconfig6",
-        &[&kxkbrc[..], &["LayoutList"]].concat(),
-    );
-    match current {
+    match run("kreadconfig6", &[&kxkbrc[..], &["LayoutList"]].concat()) {
         Ok(out) if out.status.success() && out.stdout.trim_ascii().is_empty() => {}
         Ok(out) if out.status.success() => return,
         Ok(out) => {
@@ -518,9 +524,9 @@ fn apply_system_keyboard_layout_to_plasma(user: &str) {
             return;
         }
     }
-    for (key, value) in plasma_layout_entries(&keymap::system_names()) {
+    for (key, value) in plasma_layout_entries(names) {
         let args = [&kxkbrc[..], &[key, value.as_str()]].concat();
-        match run_as_user(user, &[], "kwriteconfig6", &args) {
+        match run("kwriteconfig6", &args) {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
                 warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot set the Plasma keyboard layout");
@@ -1442,7 +1448,10 @@ mod desktop_request_tests {
 
 #[cfg(test)]
 mod plasma_layout_tests {
-    use super::plasma_layout_entries;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{ExitStatus, Output};
+
+    use super::{configure_plasma_layout, plasma_layout_entries};
     use server::wayland::keymap::XkbNames;
 
     fn names(variant: &str, options: &str) -> XkbNames {
@@ -1490,6 +1499,47 @@ mod plasma_layout_tests {
         assert_eq!(entry(&entries, "ResetOldOptions"), Some("true"));
         assert_eq!(entry(&entries, "Options"), Some("compose:ralt"));
     }
+
+    fn output(exit_code: i32, stdout: &str) -> Output {
+        Output {
+            status: ExitStatus::from_raw(exit_code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    /// Runs the decision against a profile whose kxkbrc `LayoutList` reads
+    /// `current`; the write whose key is `failing_key` fails. Returns the keys
+    /// written, in order.
+    fn written_keys(current: &str, failing_key: Option<&str>) -> Vec<String> {
+        let mut written = Vec::new();
+        configure_plasma_layout("someone", &names("", ""), |tool, args| {
+            if tool == "kreadconfig6" {
+                return Ok(output(0, current));
+            }
+            let key = args[args.len() - 2].to_string();
+            let failed = Some(key.as_str()) == failing_key;
+            written.push(key);
+            Ok(output(i32::from(failed), ""))
+        });
+        written
+    }
+
+    #[test]
+    fn an_empty_profile_gets_the_system_layout() {
+        assert_eq!(written_keys("\n", None), ["Use", "Model", "LayoutList"]);
+    }
+
+    #[test]
+    fn a_layout_the_user_chose_is_kept() {
+        assert_eq!(written_keys("us\n", None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_write_stops_before_the_layout_list() {
+        assert_eq!(written_keys("", Some("Model")), ["Use", "Model"]);
+    }
+
 }
 
 #[cfg(test)]
