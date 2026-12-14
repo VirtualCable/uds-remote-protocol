@@ -251,7 +251,9 @@ impl Desktop {
                 socket.unwrap_or(KWIN_SOCKET_PREFIX),
             ],
             // For X11 `socket` carries the display name (":99"); DAMAGE, XTEST
-            // and MIT-SHM are static Xvfb extensions, always on.
+            // and MIT-SHM are static Xvfb extensions, always on. Without
+            // -noreset Xvfb regenerates whenever its last client leaves, which
+            // drops the keymap the runner applies before the desktop connects.
             (Self::X11, _) => vec![
                 socket.unwrap_or(":99"),
                 "-screen",
@@ -259,6 +261,7 @@ impl Desktop {
                 "1920x1080x24",
                 "-nolisten",
                 "tcp",
+                "-noreset",
             ],
         }
     }
@@ -1639,5 +1642,46 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn the_x_server_keeps_its_keymap_between_clients() {
+        let args = super::Desktop::X11.compositor_args(None, Some(":99"));
+        assert!(args.contains(&"-noreset"));
+    }
+
+    #[test]
+    #[ignore = "requires Xvfb and setxkbmap"]
+    fn a_layout_survives_its_client_leaving() {
+        let display = ":93";
+        let mut xvfb = Command::new("Xvfb")
+            .args(super::Desktop::X11.compositor_args(None, Some(display)))
+            .spawn()
+            .expect("Xvfb");
+        let socket = std::path::Path::new("/tmp/.X11-unix/X93");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let setxkbmap = |args: &[&str]| {
+            Command::new("setxkbmap")
+                .args(["-display", display])
+                .args(args)
+                .output()
+                .expect("setxkbmap")
+        };
+        let applied = setxkbmap(&["-layout", "es"]);
+        thread::sleep(Duration::from_millis(500));
+        let query = setxkbmap(&["-query"]);
+        let _ = xvfb.kill();
+        let _ = xvfb.wait();
+        assert!(applied.status.success());
+        let layout = String::from_utf8_lossy(&query.stdout).into_owned();
+        assert!(
+            layout
+                .lines()
+                .any(|line| line.starts_with("layout:") && line.ends_with(" es")),
+            "{layout}"
+        );
     }
 }

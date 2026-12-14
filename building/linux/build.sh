@@ -10,6 +10,10 @@
 #   ./build.sh                  # release build of server + service
 #   PROFILE=dev ./build.sh      # cargo profile (default: release)
 #   JOBS=8 ./build.sh           # cargo parallelism (default: all cores)
+#   FEATURES=... ./build.sh     # server features (default below)
+#
+# Keep x11 in FEATURES: without it X11 sessions stream a black screen, and the
+# only trace is a capture error in the agent's stderr.
 #
 # The cargo cache lives in the named volume udsrp-target-linux; the binaries
 # are copied out to the repo's target-linux/<profile>/.
@@ -19,7 +23,7 @@ IMAGE=${IMAGE:-uds-rp-builder-linux}
 PROFILE=${PROFILE:-release}
 JOBS=${JOBS:-$(nproc)}
 VOLUME=${VOLUME:-udsrp-target-linux}
-FEATURES=${FEATURES:-wayland,wayland-headless,ladder,vp9,jpeg}
+FEATURES=${FEATURES:-wayland,wayland-headless,x11,ladder,vp9,jpeg}
 
 cd "$(dirname "$0")"
 # docker build reuses cached layers, so running it every time keeps the image
