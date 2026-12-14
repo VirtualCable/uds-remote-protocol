@@ -1267,7 +1267,7 @@ mod gnome_integration_tests {
 
 #[cfg(test)]
 mod desktop_request_tests {
-    use super::{DesktopRequest, parse_desktop_request};
+    use super::{DesktopRequest, X11_SESSIONS, parse_desktop_request};
 
     #[test]
     fn documented_ticket_desktops_map_to_their_session() {
@@ -1298,6 +1298,27 @@ mod desktop_request_tests {
         assert!(matches!(
             parse_desktop_request("auto"),
             Some(DesktopRequest::Auto)
+        ));
+    }
+
+    #[test]
+    fn every_pinned_x11_desktop_is_a_known_session() {
+        for name in ["kde-x11", "xfce", "mate", "lxde"] {
+            let Some(DesktopRequest::X11(Some(program))) = parse_desktop_request(name) else {
+                panic!("{name} does not pin an X session");
+            };
+            assert!(
+                X11_SESSIONS.iter().any(|(session, _)| *session == program),
+                "{name} pins {program}, which is not in X11_SESSIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn x11_asks_for_any_installed_x_desktop() {
+        assert!(matches!(
+            parse_desktop_request("x11"),
+            Some(DesktopRequest::X11(None))
         ));
     }
 

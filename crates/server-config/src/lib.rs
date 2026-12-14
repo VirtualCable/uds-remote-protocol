@@ -768,7 +768,9 @@ pub struct StandaloneConfig {
     pub console_takeover: TakeoverMode,
     /// Desktop the standalone session asks for (Linux), in the ticket
     /// payload's format (`"gnome"`, `"kde"`, `"kde-x11"`, `"xfce"`, `"mate"`,
-    /// `"lxde"`, `"auto"`); empty/absent = the runner's configured default.
+    /// `"lxde"`, `"x11"`, `"auto"`); empty/absent = the runner's configured
+    /// default. An X desktop that is not installed falls back to the first
+    /// installed one, not to the runner's default.
     pub desktop: Option<String>,
 }
 
