@@ -45,6 +45,7 @@ use crate::broker::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+const PLASMA_CONFIG_DEADLINE_SECS: &str = "5";
 /// Descriptor the session agent reads its connected socket from.
 const SOCKET_FD: libc::c_int = 3;
 /// Storage spool of a session, under the runtime directory of its account and
@@ -502,8 +503,15 @@ fn apply_system_keyboard_layout(user: &str, bus_address: &str, names: &keymap::X
 /// the session stays on "us".
 fn apply_system_keyboard_layout_to_plasma(user: &str) {
     configure_plasma_layout(user, &keymap::system_names(), |tool, args| {
-        run_as_user(user, &[], tool, args)
+        run_as_user(user, &[], "timeout", &deadline_args(tool, args))
     });
+}
+
+/// The runner accepts one connection at a time: a kconfig tool that hangs
+/// would hold every later session, so each call runs under coreutils
+/// `timeout`, killed if it ignores the TERM.
+fn deadline_args<'a>(tool: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+    [&["-k", "1", PLASMA_CONFIG_DEADLINE_SECS, tool][..], args].concat()
 }
 
 fn configure_plasma_layout(
@@ -1449,9 +1457,10 @@ mod desktop_request_tests {
 #[cfg(test)]
 mod plasma_layout_tests {
     use std::os::unix::process::ExitStatusExt as _;
-    use std::process::{ExitStatus, Output};
+    use std::process::{Command, ExitStatus, Output};
+    use std::time::{Duration, Instant};
 
-    use super::{configure_plasma_layout, plasma_layout_entries};
+    use super::{configure_plasma_layout, deadline_args, plasma_layout_entries};
     use server::wayland::keymap::XkbNames;
 
     fn names(variant: &str, options: &str) -> XkbNames {
@@ -1540,6 +1549,16 @@ mod plasma_layout_tests {
         assert_eq!(written_keys("", Some("Model")), ["Use", "Model"]);
     }
 
+    #[test]
+    fn a_hung_kconfig_tool_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let status = Command::new("timeout")
+            .args(deadline_args("sleep", &["60"]))
+            .status()
+            .expect("coreutils timeout");
+        assert_eq!(status.code(), Some(124));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 }
 
 #[cfg(test)]
