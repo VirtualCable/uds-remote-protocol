@@ -1287,6 +1287,69 @@ mod gnome_integration_tests {
 }
 
 #[cfg(test)]
+mod desktop_request_tests {
+    use super::{DesktopRequest, X11_SESSIONS, parse_desktop_request};
+
+    #[test]
+    fn documented_ticket_desktops_map_to_their_session() {
+        assert!(matches!(
+            parse_desktop_request("gnome"),
+            Some(DesktopRequest::Gnome)
+        ));
+        assert!(matches!(
+            parse_desktop_request("kde"),
+            Some(DesktopRequest::Kde)
+        ));
+        assert!(matches!(
+            parse_desktop_request("kde-x11"),
+            Some(DesktopRequest::X11(Some("startplasma-x11")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("xfce"),
+            Some(DesktopRequest::X11(Some("startxfce4")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("mate"),
+            Some(DesktopRequest::X11(Some("mate-session")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("lxde"),
+            Some(DesktopRequest::X11(Some("startlxde")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("auto"),
+            Some(DesktopRequest::Auto)
+        ));
+    }
+
+    #[test]
+    fn every_pinned_x11_desktop_is_a_known_session() {
+        for name in ["kde-x11", "xfce", "mate", "lxde"] {
+            let Some(DesktopRequest::X11(Some(program))) = parse_desktop_request(name) else {
+                panic!("{name} does not pin an X session");
+            };
+            assert!(
+                X11_SESSIONS.iter().any(|(session, _)| *session == program),
+                "{name} pins {program}, which is not in X11_SESSIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn x11_asks_for_any_installed_x_desktop() {
+        assert!(matches!(
+            parse_desktop_request("x11"),
+            Some(DesktopRequest::X11(None))
+        ));
+    }
+
+    #[test]
+    fn an_unknown_ticket_desktop_is_left_to_the_configured_default() {
+        assert!(parse_desktop_request("noexiste").is_none());
+    }
+}
+
+#[cfg(test)]
 mod handshake_tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
