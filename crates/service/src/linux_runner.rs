@@ -615,9 +615,15 @@ fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
 /// session (logout or the session reaper). The runner outlives every session,
 /// so each one left unreaped stays behind as a zombie.
 fn reap_when_done(mut child: Child) {
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    let pid = child.id();
+    let reaper = std::thread::Builder::new()
+        .name("udsrp-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(err) = reaper {
+        warn!(pid, error = %err, "cannot start the reaper of a session component");
+    }
 }
 
 /// The quoted entries of a GVariant string array (`['a@b', 'c']`, `@as []`).
