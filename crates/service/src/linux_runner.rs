@@ -535,7 +535,10 @@ fn start_kde_desktop(account: &Account, marker: &str) {
     ];
     for program in ["plasmashell", "kded6"] {
         match spawn_as_user(user, &env, program, &[]) {
-            Ok(_child) => info!(user, program, "KDE session component started"),
+            Ok(child) => {
+                reap_when_done(child);
+                info!(user, program, "KDE session component started");
+            }
             Err(err) => warn!(user, program, error = %format!("{err:#}"), "cannot start the KDE session component"),
         }
     }
@@ -576,7 +579,10 @@ fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
         (SESSION_MARKER, marker),
     ];
     match spawn_as_user(user, &env, program, &[]) {
-        Ok(_child) => info!(user, program, "X desktop session started"),
+        Ok(child) => {
+            reap_when_done(child);
+            info!(user, program, "X desktop session started");
+        }
         Err(err) => {
             warn!(user, program, error = %format!("{err:#}"), "cannot start the X desktop session");
             return;
@@ -602,6 +608,21 @@ fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
         Err(err) => {
             warn!(user, error = %format!("{err:#}"), "cannot apply the system keyboard layout");
         }
+    }
+}
+
+/// Session components outlive the call that starts them and end with the
+/// session (logout or the session reaper). The runner outlives every session,
+/// so each one left unreaped stays behind as a zombie.
+fn reap_when_done(mut child: Child) {
+    let pid = child.id();
+    let reaper = std::thread::Builder::new()
+        .name("udsrp-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(err) = reaper {
+        warn!(pid, error = %err, "cannot start the reaper of a session component");
     }
 }
 
@@ -1266,6 +1287,69 @@ mod gnome_integration_tests {
 }
 
 #[cfg(test)]
+mod desktop_request_tests {
+    use super::{DesktopRequest, X11_SESSIONS, parse_desktop_request};
+
+    #[test]
+    fn documented_ticket_desktops_map_to_their_session() {
+        assert!(matches!(
+            parse_desktop_request("gnome"),
+            Some(DesktopRequest::Gnome)
+        ));
+        assert!(matches!(
+            parse_desktop_request("kde"),
+            Some(DesktopRequest::Kde)
+        ));
+        assert!(matches!(
+            parse_desktop_request("kde-x11"),
+            Some(DesktopRequest::X11(Some("startplasma-x11")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("xfce"),
+            Some(DesktopRequest::X11(Some("startxfce4")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("mate"),
+            Some(DesktopRequest::X11(Some("mate-session")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("lxde"),
+            Some(DesktopRequest::X11(Some("startlxde")))
+        ));
+        assert!(matches!(
+            parse_desktop_request("auto"),
+            Some(DesktopRequest::Auto)
+        ));
+    }
+
+    #[test]
+    fn every_pinned_x11_desktop_is_a_known_session() {
+        for name in ["kde-x11", "xfce", "mate", "lxde"] {
+            let Some(DesktopRequest::X11(Some(program))) = parse_desktop_request(name) else {
+                panic!("{name} does not pin an X session");
+            };
+            assert!(
+                X11_SESSIONS.iter().any(|(session, _)| *session == program),
+                "{name} pins {program}, which is not in X11_SESSIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn x11_asks_for_any_installed_x_desktop() {
+        assert!(matches!(
+            parse_desktop_request("x11"),
+            Some(DesktopRequest::X11(None))
+        ));
+    }
+
+    #[test]
+    fn an_unknown_ticket_desktop_is_left_to_the_configured_default() {
+        assert!(parse_desktop_request("noexiste").is_none());
+    }
+}
+
+#[cfg(test)]
 mod handshake_tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1590,6 +1674,30 @@ mod granted_session_tests {
             Some("stop-ticket"),
             "stop keeps its ticket"
         );
+    }
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::reap_when_done;
+
+    /// Covers the reaper alone: the calls in `start_kde_desktop` and
+    /// `start_x11_desktop` spawn real desktops as the session user, so dropping
+    /// one of them is not caught here.
+    #[test]
+    fn a_finished_session_component_leaves_no_zombie() {
+        let child = Command::new("true").spawn().expect("spawn");
+        let proc_entry = format!("/proc/{}", child.id());
+        reap_when_done(child);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Path::new(&proc_entry).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!Path::new(&proc_entry).exists());
     }
 }
 
