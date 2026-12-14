@@ -13,15 +13,15 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-codec = { workspace = true, optional = true }
-udsscard-proto = { path = "../udsscard-proto" }
-udscredprov = { path = "../udscredprov" }
 
 [features]
 mf-probe = ["codec/codec-mf"]
 nvenc-probe = ["codec/codec-nvenc"]
 
 [target.'cfg(windows)'.dependencies]
+codec = { workspace = true, optional = true }
+udsscard-proto = { path = "../udsscard-proto" }
+udscredprov = { path = "../udscredprov" }
 widestring = "1.2"
 windows = { workspace = true, features = [
     "Win32_Foundation",

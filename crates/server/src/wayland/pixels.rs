@@ -125,10 +125,9 @@ mod tests {
 
     #[test]
     fn zero_height_gives_empty_output() {
-        assert!(
-            to_bgra(PixelFormat::Bgra, 4, 0, 16, &[])
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            to_bgra(PixelFormat::Bgra, 4, 0, 16, &[]).unwrap(),
+            [] as [u8; 0]
         );
     }
 }

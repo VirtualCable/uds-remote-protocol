@@ -77,10 +77,8 @@ impl InputInjector for PortalInjector {
 
     fn pointer_wheel(&mut self, delta: i16, hdelta: i16) {
         // NotifyPointerAxisDiscrete counts clicks, not protocol delta units.
-        let vertical = pointer::discrete_clicks(
-            &mut self.vertical_remainder,
-            pointer::vertical_steps(delta),
-        );
+        let vertical =
+            pointer::discrete_clicks(&mut self.vertical_remainder, pointer::vertical_steps(delta));
         if vertical != 0 {
             self.send(PortalCommand::Scroll {
                 axis: Axis::Vertical,

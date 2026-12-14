@@ -297,7 +297,7 @@ fn parse_args() -> Result<Args> {
                     // Untrusted broker input (§18.78): bad quality policy
                     // falls back to the §12.5 defaults, never kills the agent.
                     Err(e) => {
-                        warn!(error = %e, "bad quality policy in the agent config; using defaults")
+                        warn!(error = %e, "bad quality policy in the agent config; using defaults");
                     }
                 }
             }
@@ -445,8 +445,7 @@ fn apply_config_file(args: &mut Args, raw_args: &[String]) -> Result<bool> {
         args.fps_adapt = standalone
             .adaptive_fps
             .as_ref()
-            .map(server::config::AdaptiveFpsTuning::to_wire)
-            .unwrap_or_default();
+            .map_or_default(server::config::AdaptiveFpsTuning::to_wire);
         args.stats_csv = standalone.stats_csv.as_ref().map(std::path::PathBuf::from);
         if let Some(cam_sink) = &standalone.cam_sink {
             args.cam_sink.clone_from(cam_sink);
@@ -1295,6 +1294,10 @@ struct AudioPacket {
 /// apartment thread), which reports readiness back before this function
 /// returns: on init failure it returns `None` (audio disabled) instead of
 /// announcing a stream that would never send.
+#[expect(
+    clippy::too_many_lines,
+    reason = "audio capture, telemetry, encoding and pacing share one thread-local loop"
+)]
 fn spawn_audio(
     preset: AudioPreset,
     clock_start: Instant,
@@ -1363,12 +1366,11 @@ fn spawn_audio(
                     (level_sq as f64 / level_samples as f64).sqrt()
                 };
                 let captured_now = source.captured_bytes();
-                let elapsed_secs = level_last.elapsed().as_secs_f64();
-                let bytes_per_sec = if elapsed_secs > 0.0 {
-                    ((captured_now - level_last_bytes) as f64 / elapsed_secs).round() as u64
-                } else {
-                    0
-                };
+                let elapsed_micros = level_last.elapsed().as_micros();
+                let delta = u128::from(captured_now.saturating_sub(level_last_bytes));
+                let bytes_per_sec = (delta * 1_000_000)
+                    .checked_div(elapsed_micros)
+                    .map_or(0, |rate| u64::try_from(rate).unwrap_or(u64::MAX));
                 level_last_bytes = captured_now;
                 info!(
                     peak = level_peak,
@@ -2434,7 +2436,9 @@ fn setup_mic(args: &Args) -> Option<std::sync::mpsc::SyncSender<Vec<u8>>> {
         }
         #[cfg(not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))))]
         {
-            warn!("--mic-sink pipewire needs Linux with the wayland or x11 feature; audio-in disabled");
+            warn!(
+                "--mic-sink pipewire needs Linux with the wayland or x11 feature; audio-in disabled"
+            );
             return None;
         }
     } else if let Some(path) = args.mic_sink.strip_prefix("wav:") {
@@ -2964,9 +2968,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
     // Policy-gated (§18.78); best-effort like the clipboard: when the
     // directory cannot be created the channel answers errors but the
     // session goes on.
-    let mut spool = if !args.storage {
-        None
-    } else {
+    let mut spool = if args.storage {
         match server::storage::Spool::open(
             args.spool
                 .clone()
@@ -2982,6 +2984,8 @@ async fn serve_stream<T: ReliableTransport + 'static>(
                 None
             }
         }
+    } else {
+        None
     };
     // Download chunk pump: 4 x 64 KiB per millisecond tick ≈ 256 MiB/s of
     // headroom; the stream's own backpressure throttles the real rate.
@@ -3371,11 +3375,10 @@ async fn serve_stream<T: ReliableTransport + 'static>(
                 if let Err(e) = legs.send_stream(channel::CONTROL, keepalive_wire.clone()) {
                     warn!("stream keepalive queue failed: {e}");
                 }
-                if let Some(d) = &legs.udp {
-                    if let Err(e) = d.lock().await.send(channel::CONTROL, &keepalive_wire).await {
+                if let Some(d) = &legs.udp
+                    && let Err(e) = d.lock().await.send(channel::CONTROL, &keepalive_wire).await {
                         warn!("UDP keepalive send failed: {e}");
                     }
-                }
             }
             _ = liveness_tick.tick() => {
                 if last_recv.elapsed() >= CLIENT_LIVENESS_TIMEOUT {
@@ -3923,6 +3926,10 @@ impl ControlState {
 
 /// Handles one packet from the reliable stream: input events (§10) and
 /// control messages (§12).
+#[expect(
+    clippy::too_many_lines,
+    reason = "input forwarding, flood control and control dispatch are one ordered handler"
+)]
 fn handle_stream_packet(ctl: &mut ControlState, enc: &EncoderHandle, ch: u16, buf: &[u8]) {
     if ch == channel::INPUT {
         // Secure mode (§18.41): forward the raw wire message to the helper
@@ -3993,7 +4000,7 @@ fn handle_stream_packet(ctl: &mut ControlState, enc: &EncoderHandle, ch: u16, bu
                 // §18.78 log cap: malformed wire records arrive at wire
                 // rate, so aggregate instead of logging each one.
                 ctl.bad_input_msgs += 1;
-                if ctl.bad_input_msgs == 1 || ctl.bad_input_msgs % 1000 == 0 {
+                if ctl.bad_input_msgs == 1 || ctl.bad_input_msgs.is_multiple_of(1000) {
                     warn!(count = ctl.bad_input_msgs, "bad input message: {e}");
                 }
             }
@@ -4069,7 +4076,7 @@ fn handle_stream_packet(ctl: &mut ControlState, enc: &EncoderHandle, ch: u16, bu
         Err(e) => {
             // §18.78 log cap: same aggregation as malformed input records.
             ctl.bad_control_msgs += 1;
-            if ctl.bad_control_msgs == 1 || ctl.bad_control_msgs % 1000 == 0 {
+            if ctl.bad_control_msgs == 1 || ctl.bad_control_msgs.is_multiple_of(1000) {
                 warn!(
                     count = ctl.bad_control_msgs,
                     "undecodable control message: {e}"
@@ -4310,8 +4317,6 @@ struct EncoderOutput {
 struct EncoderHandle {
     /// Command channel to the thread.
     cmd_tx: std::sync::mpsc::Sender<EncoderCmd>,
-    /// Codec of the encoder currently installed (for display announces).
-    codec: std::sync::Arc<std::sync::Mutex<codec::VideoCodecType>>,
 }
 
 impl EncoderHandle {
@@ -4322,11 +4327,6 @@ impl EncoderHandle {
         if self.cmd_tx.send(cmd).is_err() {
             warn!("encoder thread ended; command dropped");
         }
-    }
-
-    /// Codec of the installed encoder.
-    fn codec(&self) -> codec::VideoCodecType {
-        *self.codec.lock().expect("encoder codec")
     }
 }
 
@@ -4406,7 +4406,7 @@ fn spawn_encoder_thread(
             }
         })
         .expect("spawn display-encoder thread");
-    (EncoderHandle { cmd_tx, codec }, out_rx)
+    (EncoderHandle { cmd_tx }, out_rx)
 }
 
 /// Ladder tuning parsed from the `--ladder` spec: the sensitivity policy

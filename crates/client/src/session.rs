@@ -2299,7 +2299,7 @@ mod presentation_order_tests {
         assert_eq!(w.present_queue.frames.len(), 8);
         assert_eq!(w.avsync_stats.held, 8);
         assert_eq!(w.avsync_stats.dropped_stale, 1);
-        assert!(w.presented.is_empty());
+        assert_eq!(w.presented, [] as [u8; 0]);
         w.audio_clock.store(1_200, Ordering::Relaxed);
         let _ = w.avsync_pump();
         assert_eq!(w.presented, (1..=8).collect::<Vec<u8>>());
@@ -2314,7 +2314,7 @@ mod presentation_order_tests {
         w.stale_valve_open = true;
         w.audio_clock.store(1_080, Ordering::Relaxed);
         w.present_or_hold(0, 8, frame(8), 1_108);
-        assert!(w.presented.is_empty());
+        assert_eq!(w.presented, [] as [u8; 0]);
         assert!(w.stale_valve_open);
         assert_eq!(w.avsync_stats.dropped_stale, 1);
         w.audio_clock.store(1_108, Ordering::Relaxed);

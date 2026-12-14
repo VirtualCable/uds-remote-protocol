@@ -74,15 +74,15 @@ impl FpsPolicy {
             })?;
             match key.trim() {
                 "min_fps" => {
-                    policy.min_fps = value.parse().map_err(|_| anyhow::anyhow!("bad min_fps"))?
+                    policy.min_fps = value.parse().map_err(|_| anyhow::anyhow!("bad min_fps"))?;
                 }
                 "high" => {
                     policy.high_load = value
                         .parse()
-                        .map_err(|_| anyhow::anyhow!("bad high_load"))?
+                        .map_err(|_| anyhow::anyhow!("bad high_load"))?;
                 }
                 "low" => {
-                    policy.low_load = value.parse().map_err(|_| anyhow::anyhow!("bad low_load"))?
+                    policy.low_load = value.parse().map_err(|_| anyhow::anyhow!("bad low_load"))?;
                 }
                 "hold_up_ms" => {
                     policy.hold_up = Duration::from_millis(

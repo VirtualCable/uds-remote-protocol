@@ -374,7 +374,9 @@ mod tests {
 
     impl Xvfb {
         fn start(number: u32) -> Self {
-            let _startup = XVFB_STARTUP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _startup = XVFB_STARTUP
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let display = format!(":{number}");
             let child = Command::new("Xvfb")
                 .args([display.as_str(), "-noreset", "-nolisten", "tcp"])

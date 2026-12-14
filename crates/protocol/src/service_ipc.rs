@@ -276,6 +276,54 @@ pub fn encode_agent_config(config: &AgentConfig) -> Vec<u8> {
     out
 }
 
+fn decode_handoff(mut rest: &[u8]) -> Result<Option<HandoffInfo>, DecodeError> {
+    match rest[0] {
+        0 => {
+            if rest.len() != 1 {
+                return Err(DecodeError::BadLength);
+            }
+            Ok(None)
+        }
+        1 => {
+            rest = &rest[1..];
+            if rest.len() < 16 + SESSION_SALT_LEN + 2 {
+                return Err(DecodeError::Truncated);
+            }
+            let send_seq = u64::from_le_bytes(rest[..8].try_into().expect("8-byte slice"));
+            let recv_seq = u64::from_le_bytes(rest[8..16].try_into().expect("8-byte slice"));
+            rest = &rest[16..];
+            let mut session_salt = [0u8; SESSION_SALT_LEN];
+            session_salt.copy_from_slice(&rest[..SESSION_SALT_LEN]);
+            rest = &rest[SESSION_SALT_LEN..];
+            let hello_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+            rest = &rest[2..];
+            if hello_len > MAX_STRING_LEN || rest.len() < hello_len + 4 {
+                return Err(DecodeError::BadLength);
+            }
+            let hello = rest[..hello_len].to_vec();
+            rest = &rest[hello_len..];
+            let sock_len = u32::from_le_bytes(rest[..4].try_into().expect("4-byte slice")) as usize;
+            rest = &rest[4..];
+            if sock_len > MAX_SOCKET_INFO_LEN || rest.len() != sock_len {
+                return Err(DecodeError::BadLength);
+            }
+            let socket_info = rest[..sock_len].to_vec();
+            rest = &rest[sock_len..];
+            if !rest.is_empty() {
+                return Err(DecodeError::BadLength);
+            }
+            Ok(Some(HandoffInfo {
+                send_seq,
+                recv_seq,
+                session_salt,
+                hello,
+                socket_info,
+            }))
+        }
+        _ => Err(DecodeError::BadLength),
+    }
+}
+
 /// Decodes one frame. Trailing bytes are an error (the frame ends at EOF).
 ///
 /// # Errors
@@ -320,51 +368,7 @@ pub fn decode_agent_config(buf: &[u8]) -> Result<AgentConfig, DecodeError> {
     let input_events_per_sec = u32::from_le_bytes(rest[17..21].try_into().expect("4-byte slice"));
     let channels = rest[21];
     rest = &rest[22..];
-    let handoff = match rest[0] {
-        0 => {
-            if rest.len() != 1 {
-                return Err(DecodeError::BadLength);
-            }
-            None
-        }
-        1 => {
-            rest = &rest[1..];
-            if rest.len() < 16 + SESSION_SALT_LEN + 2 {
-                return Err(DecodeError::Truncated);
-            }
-            let send_seq = u64::from_le_bytes(rest[..8].try_into().expect("8-byte slice"));
-            let recv_seq = u64::from_le_bytes(rest[8..16].try_into().expect("8-byte slice"));
-            rest = &rest[16..];
-            let mut session_salt = [0u8; SESSION_SALT_LEN];
-            session_salt.copy_from_slice(&rest[..SESSION_SALT_LEN]);
-            rest = &rest[SESSION_SALT_LEN..];
-            let hello_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
-            rest = &rest[2..];
-            if hello_len > MAX_STRING_LEN || rest.len() < hello_len + 4 {
-                return Err(DecodeError::BadLength);
-            }
-            let hello = rest[..hello_len].to_vec();
-            rest = &rest[hello_len..];
-            let sock_len = u32::from_le_bytes(rest[..4].try_into().expect("4-byte slice")) as usize;
-            rest = &rest[4..];
-            if sock_len > MAX_SOCKET_INFO_LEN || rest.len() != sock_len {
-                return Err(DecodeError::BadLength);
-            }
-            let socket_info = rest[..sock_len].to_vec();
-            rest = &rest[sock_len..];
-            if !rest.is_empty() {
-                return Err(DecodeError::BadLength);
-            }
-            Some(HandoffInfo {
-                send_seq,
-                recv_seq,
-                session_salt,
-                hello,
-                socket_info,
-            })
-        }
-        _ => return Err(DecodeError::BadLength),
-    };
+    let handoff = decode_handoff(rest)?;
     let [
         bind,
         output_name,

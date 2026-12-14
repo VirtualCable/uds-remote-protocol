@@ -410,8 +410,7 @@ impl UserSession {
         let locale = pam_env
             .iter()
             .find(|(key, _)| key == "LANG" || key == "LC_ALL")
-            .map(|(_, value)| value.clone())
-            .unwrap_or_else(|| "C.UTF-8".to_string());
+            .map_or_else(|| "C.UTF-8".to_string(), |(_, value)| value.clone());
         let mut command = Command::new(request.compositor);
         command
             .args(request.compositor_args)
@@ -945,14 +944,21 @@ fn ensure_pipewire(account: &Account, runtime_dir: &Path) {
     match start {
         Ok(status) if status.success() => {}
         Ok(status) => warn!(user = account.uid, %status, "the session PipeWire did not start"),
-        Err(err) => warn!(user = account.uid, error = %format!("{err:#}"), "the session PipeWire did not start"),
+        Err(err) => {
+            warn!(user = account.uid, error = %format!("{err:#}"), "the session PipeWire did not start");
+        }
     }
 }
 
 /// Runs `program` as the session user with the runtime dir set and returns
 /// its output. Best-effort helper for session plumbing; callers decide how
 /// much of a failure matters.
-fn run_user_command(account: &Account, runtime_dir: &Path, program: &str, args: &[&str]) -> Result<std::process::Output> {
+fn run_user_command(
+    account: &Account,
+    runtime_dir: &Path,
+    program: &str,
+    args: &[&str],
+) -> Result<std::process::Output> {
     let identity = account.identity()?;
     let mut command = Command::new(program);
     command
@@ -1002,8 +1008,12 @@ fn ensure_audio_sink(account: &Account, runtime_dir: &Path) {
             let _ = run_user_command(account, runtime_dir, "pactl", &["set-default-sink", SINK]);
             info!(user = account.uid, "session audio sink created ({SINK})");
         }
-        Ok(output) => warn!(user = account.uid, status = %output.status, "the session audio sink was not created"),
-        Err(err) => warn!(user = account.uid, error = %format!("{err:#}"), "the session audio sink was not created"),
+        Ok(output) => {
+            warn!(user = account.uid, status = %output.status, "the session audio sink was not created");
+        }
+        Err(err) => {
+            warn!(user = account.uid, error = %format!("{err:#}"), "the session audio sink was not created");
+        }
     }
 }
 
@@ -1317,7 +1327,11 @@ fn publish_activation_env(
         format!("XDG_RUNTIME_DIR={}", runtime_dir.display()),
         format!("LANG={locale}"),
     ];
-    assignments.extend(compositor_env.iter().map(|(key, value)| format!("{key}={value}")));
+    assignments.extend(
+        compositor_env
+            .iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
     let mut command = Command::new("dbus-update-activation-environment");
     command
         .args(&assignments)

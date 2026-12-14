@@ -32,12 +32,12 @@ use zbus::names::BusName;
 use zbus::zvariant::DynamicType;
 use zbus::{Connection, Message, OwnedObjectPath, OwnedVariant, Proxy, Variant, fdo};
 
+use super::capture::CursorSlot;
 use super::capture::PipeWireCapture;
 use super::frame_slot::FrameSlot;
 use super::keymap;
 use super::pointer;
 use super::portal::PortalStream;
-use super::capture::CursorSlot;
 use super::{FORMAT_TIMEOUT, WaylandCapture};
 use crate::input::InputInjector;
 
@@ -229,10 +229,8 @@ impl InputInjector for MutterInjector {
 
     fn pointer_wheel(&mut self, delta: i16, hdelta: i16) {
         // NotifyPointerAxisDiscrete counts clicks, not protocol delta units.
-        let vertical = pointer::discrete_clicks(
-            &mut self.vertical_remainder,
-            pointer::vertical_steps(delta),
-        );
+        let vertical =
+            pointer::discrete_clicks(&mut self.vertical_remainder, pointer::vertical_steps(delta));
         if vertical != 0 {
             self.send(MutterCommand::Scroll {
                 axis: AXIS_VERTICAL,

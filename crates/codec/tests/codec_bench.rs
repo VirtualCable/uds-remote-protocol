@@ -13,7 +13,7 @@
 
 use std::time::Instant;
 
-use codec::{VideoEncoder, VideoFrame};
+use codec::VideoFrame;
 
 /// Moving pattern: gradient + shifting bar (encode load representative of a
 /// desktop with a changing region).

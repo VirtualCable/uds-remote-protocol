@@ -350,6 +350,10 @@ fn webp_roundtrip(acc: &mut Acc, bgra: &[u8], w: u32, h: u32, quality: f32) {
 
 #[test]
 #[ignore = "benchmark: run explicitly in release"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one benchmark scenario intentionally compares every codec over the same frames"
+)]
 fn rects_vs_fullframe() {
     let mut src = Src::new();
     // VP9 encoder/decoder are built lazily at the first frame's real

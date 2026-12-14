@@ -182,7 +182,11 @@ const MAX_CURSOR_DIM: u32 = 256;
 /// Converts the bitmap of one cursor metadata to a wire cursor shape
 /// (tightly packed RGBA8). `None` for empty, oversized, or unsupported
 /// bitmaps.
-fn cursor_shape(cursor: &MetaCursor, bitmap: &MetaBitmap, premultiplied: bool) -> Option<CapturedCursor> {
+fn cursor_shape(
+    cursor: &MetaCursor,
+    bitmap: &MetaBitmap,
+    premultiplied: bool,
+) -> Option<CapturedCursor> {
     let size = bitmap.size();
     let (width, height) = (size.width, size.height);
     if width == 0 || height == 0 || width > MAX_CURSOR_DIM || height > MAX_CURSOR_DIM {
@@ -210,9 +214,7 @@ fn cursor_shape(cursor: &MetaCursor, bitmap: &MetaBitmap, premultiplied: bool) -
             };
             let alpha = if opaque { 0xFF } else { pixel[3] };
             if premultiplied && !opaque && alpha > 0 && alpha < 0xFF {
-                let unpremultiply = |c: u8| {
-                    (u16::from(c) * 255 / u16::from(alpha)).min(255) as u8
-                };
+                let unpremultiply = |c: u8| (u16::from(c) * 255 / u16::from(alpha)).min(255) as u8;
                 c0 = unpremultiply(c0);
                 c1 = unpremultiply(c1);
                 c2 = unpremultiply(c2);
@@ -674,7 +676,12 @@ mod tests {
             usize::try_from(frame.width * frame.height * 4).unwrap()
         );
         assert!(
-            frame.data.chunks_exact(4).all(|pixel| pixel[3] == 0xFF),
+            frame
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0xFF),
             "BGRx sources must come out with opaque alpha"
         );
         drop(capture);

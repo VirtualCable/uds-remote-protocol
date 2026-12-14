@@ -293,7 +293,7 @@ mod tests {
     fn open_jobs_are_capped() {
         let dir = std::env::temp_dir().join(format!("uds-print-test-jobs-{}", std::process::id()));
         let mut sink = PdfToDirSink::new(dir.clone(), 1 << 20).expect("dir");
-        for id in 0..MAX_OPEN_JOBS as u32 {
+        for id in 0..u32::try_from(MAX_OPEN_JOBS).expect("job limit fits u32") {
             sink.create_job(id, "UDS Printer", "j").unwrap();
         }
         assert!(

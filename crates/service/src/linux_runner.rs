@@ -90,7 +90,8 @@ export default class UrpDisableScreenSharing {
 /// private bus, `org.freedesktop.secrets` resolves to /bin/false. A headless
 /// session has no keyring to unlock, and gnome-terminal waited ~25 s on the
 /// activation before starting.
-const SECRETS_SHADOW_SERVICE: &str = "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/bin/false\n";
+const SECRETS_SHADOW_SERVICE: &str =
+    "[D-BUS Service]\nName=org.freedesktop.secrets\nExec=/bin/false\n";
 
 /// Settings shared by every connection.
 struct Runner {
@@ -162,7 +163,10 @@ pub fn run() -> Result<()> {
     // adopted by init. Reap them before accepting connections.
     let orphans = end_orphaned_sessions();
     if !orphans.is_empty() {
-        info!(sessions = orphans.len(), "reaped sessions of a previous runner");
+        info!(
+            sessions = orphans.len(),
+            "reaped sessions of a previous runner"
+        );
     }
     // Sessions may land on any installed desktop (the ticket can ask for
     // one), so every servable desktop gets its integration, not only the
@@ -173,7 +177,7 @@ pub fn run() -> Result<()> {
     if Path::new(Desktop::Kde.default_compositor()).exists() {
         ensure_kde_integration(&runner);
     }
-    accept_loop(runner)
+    accept_loop(&runner)
 }
 
 fn parse_args() -> Result<Options> {
@@ -288,7 +292,10 @@ fn desktop_servable(desktop: Desktop, compositor: &Path, preferred_x11: Option<&
 fn resolve_session_desktop(runner: &Runner, ticket: Option<&str>) -> Result<SessionDesktop> {
     let request = ticket.and_then(|name| {
         parse_desktop_request(name).or_else(|| {
-            warn!(desktop = name, "ticket asks for an unknown desktop; the configured default applies");
+            warn!(
+                desktop = name,
+                "ticket asks for an unknown desktop; the configured default applies"
+            );
             None
         })
     });
@@ -303,7 +310,10 @@ fn resolve_session_desktop(runner: &Runner, ticket: Option<&str>) -> Result<Sess
         ],
         None => Vec::new(),
     };
-    if !candidates.iter().any(|(desktop, _)| *desktop == runner.desktop) {
+    if !candidates
+        .iter()
+        .any(|(desktop, _)| *desktop == runner.desktop)
+    {
         candidates.push((runner.desktop, None));
     }
     for (desktop, preferred_x11) in candidates {
@@ -313,14 +323,21 @@ fn resolve_session_desktop(runner: &Runner, ticket: Option<&str>) -> Result<Sess
             PathBuf::from(desktop.default_compositor())
         };
         if desktop_servable(desktop, &compositor, preferred_x11) {
-            info!(?desktop, ticket = ticket.unwrap_or("-"), "session desktop resolved");
+            info!(
+                ?desktop,
+                ticket = ticket.unwrap_or("-"),
+                "session desktop resolved"
+            );
             return Ok(SessionDesktop {
                 desktop,
                 compositor,
                 preferred_x11,
             });
         }
-        info!(?desktop, "desktop is not servable on this host; trying the next candidate");
+        info!(
+            ?desktop,
+            "desktop is not servable on this host; trying the next candidate"
+        );
     }
     bail!(
         "invalid desktop: {} (and the configured default {:?} is unavailable too)",
@@ -485,7 +502,10 @@ fn apply_system_keyboard_layout(user: &str, bus_address: &str, names: &keymap::X
         &["set", "org.gnome.desktop.input-sources", "sources", &value],
     ) {
         Ok(out) if out.status.success() => {
-            info!(user, layout, "session keyboard layout set from the system configuration");
+            info!(
+                user,
+                layout, "session keyboard layout set from the system configuration"
+            );
         }
         Ok(out) => {
             warn!(user, stderr = %String::from_utf8_lossy(&out.stderr), "cannot set the session keyboard layout");
@@ -556,10 +576,7 @@ fn configure_plasma_layout(
 /// `LayoutList` goes last: it is what the guard reads, so a write that stops
 /// halfway leaves it empty and the next session repairs the file.
 fn plasma_layout_entries(names: &keymap::XkbNames) -> Vec<(&'static str, String)> {
-    let mut entries = vec![
-        ("Use", "true".to_string()),
-        ("Model", names.model.clone()),
-    ];
+    let mut entries = vec![("Use", "true".to_string()), ("Model", names.model.clone())];
     if !names.variant.is_empty() {
         entries.push(("VariantList", names.variant.clone()));
     }
@@ -595,7 +612,10 @@ fn start_kde_desktop(account: &Account, marker: &str) {
         }
     }
     let Some(bus) = account.bus_address.as_deref() else {
-        warn!(user, "KDE session has no private bus; the shell is not started");
+        warn!(
+            user,
+            "KDE session has no private bus; the shell is not started"
+        );
         return;
     };
     let env = [
@@ -618,7 +638,9 @@ fn start_kde_desktop(account: &Account, marker: &str) {
                 reap_when_done(child);
                 info!(user, program, "KDE session component started");
             }
-            Err(err) => warn!(user, program, error = %format!("{err:#}"), "cannot start the KDE session component"),
+            Err(err) => {
+                warn!(user, program, error = %format!("{err:#}"), "cannot start the KDE session component");
+            }
         }
     }
 }
@@ -645,11 +667,17 @@ fn start_x11_desktop(
     let runtime_dir = account.runtime_dir.to_string_lossy().into_owned();
     let display = account.display.to_string_lossy().into_owned();
     let Some(&(program, xdg)) = x11_session(preferred) else {
-        warn!(user, "no X desktop session found (startxfce4, mate-session, startlxde); the display stays empty");
+        warn!(
+            user,
+            "no X desktop session found (startxfce4, mate-session, startlxde); the display stays empty"
+        );
         return;
     };
     let Some(bus) = account.bus_address.as_deref() else {
-        warn!(user, "X11 session has no private bus; the desktop is not started");
+        warn!(
+            user,
+            "X11 session has no private bus; the desktop is not started"
+        );
         return;
     };
     let env = [
@@ -677,9 +705,12 @@ fn start_x11_desktop(
         }
     }
     let mut args = vec![
-        "-rules", names.rules.as_str(),
-        "-model", names.model.as_str(),
-        "-layout", names.layout.as_str(),
+        "-rules",
+        names.rules.as_str(),
+        "-model",
+        names.model.as_str(),
+        "-layout",
+        names.layout.as_str(),
     ];
     if !names.variant.is_empty() {
         args.extend(["-variant", names.variant.as_str()]);
@@ -742,9 +773,7 @@ fn load_runner(options: Options) -> Result<Runner> {
         server_config::ConnectionMethod::Oneshot => {
             bail!("connection_method = \"oneshot\" is not supported by the linux runner");
         }
-        server_config::ConnectionMethod::Standalone => {
-            Arc::new(StandaloneProvider::new(&config)?)
-        }
+        server_config::ConnectionMethod::Standalone => Arc::new(StandaloneProvider::new(&config)?),
     };
     info!(config = %path.display(), mode = provider.mode(), "linux runner configured");
     let desktop = options.desktop;
@@ -772,7 +801,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .context("creating the runtime")
 }
 
-fn accept_loop(runner: Arc<Runner>) -> Result<()> {
+fn accept_loop(runner: &Arc<Runner>) -> Result<()> {
     let runtime = runtime()?;
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind(runner.bind))
@@ -786,16 +815,20 @@ fn accept_loop(runner: Arc<Runner>) -> Result<()> {
         let socket = socket.into_std().context("detaching the accepted socket")?;
         // Served on this thread: pam_loginuid writes /proc/self/loginuid, and
         // that write fails from a worker thread.
-        if let Err(err) = serve_connection(socket, peer, Arc::clone(&runner)) {
+        if let Err(err) = serve_connection(socket, peer, runner) {
             warn!(%peer, error = %format!("{err:#}"), "connection ended without a session");
         }
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the authenticated session lifecycle is deliberately kept in one ordered function"
+)]
 fn serve_connection(
     socket: std::net::TcpStream,
     peer: SocketAddr,
-    runner: Arc<Runner>,
+    runner: &Arc<Runner>,
 ) -> Result<()> {
     let runtime = runtime()?;
     let (mut stream, mut grant) = runtime.block_on(async {
@@ -814,7 +847,7 @@ fn serve_connection(
     let (logon, stop_grant) = split_grant(&mut grant);
     let _granted = GrantedSession {
         runtime: &runtime,
-        runner: Arc::clone(&runner),
+        runner: Arc::clone(runner),
         grant: stop_grant,
         started,
     };
@@ -826,7 +859,7 @@ fn serve_connection(
     let video = grant.video.as_ref();
     let credentials = logon.context("the ticket carries no logon credentials")?;
 
-    let session_desktop = match resolve_session_desktop(&runner, grant.desktop.as_deref()) {
+    let session_desktop = match resolve_session_desktop(runner, grant.desktop.as_deref()) {
         Ok(resolved) => resolved,
         Err(err) => {
             warn!(%peer, error = %format!("{err:#}"), "session refused: no servable desktop");
@@ -850,7 +883,12 @@ fn serve_connection(
             .encode()?,
         ),
     )?;
-    let mut session = login(&runner, &session_desktop, &credentials.user, &credentials.password)?;
+    let mut session = login(
+        runner,
+        &session_desktop,
+        &credentials.user,
+        &credentials.password,
+    )?;
     let bus_address = session.bus_address().map(str::to_owned);
     let socket_path = session.socket().to_path_buf();
     let (uid, gid) = session.ids();
@@ -962,7 +1000,7 @@ fn serve_connection(
     };
 
     let _spool = SessionSpool(account.spool_dir());
-    let mut child = spawn_agent(&runner, desktop, &account, &agent, socket.as_raw_fd())?;
+    let mut child = spawn_agent(runner, desktop, &account, &agent, socket.as_raw_fd())?;
     drop(socket);
     let status = wait_for_agent(&mut child, || session.compositor_exited())
         .context("waiting for the session agent")?;
@@ -1145,7 +1183,12 @@ async fn settle_abandoned<P: ConnectionProvider + ?Sized + 'static>(
     }
 }
 
-fn login(runner: &Runner, session_desktop: &SessionDesktop, user: &str, password: &str) -> Result<UserSession> {
+fn login(
+    runner: &Runner,
+    session_desktop: &SessionDesktop,
+    user: &str,
+    password: &str,
+) -> Result<UserSession> {
     let desktop = session_desktop.desktop;
     let config = runner
         .compositor_config
@@ -1163,10 +1206,8 @@ fn login(runner: &Runner, session_desktop: &SessionDesktop, user: &str, password
         Some(number) => Some(format!("/tmp/.X11-unix/X{number}")),
         None => desktop.socket_prefix().map(unique_socket_name),
     };
-    let compositor_args = desktop.compositor_args(
-        config.as_deref(),
-        x11_name.as_deref().or(socket.as_deref()),
-    );
+    let compositor_args =
+        desktop.compositor_args(config.as_deref(), x11_name.as_deref().or(socket.as_deref()));
     UserSession::start(&SessionRequest {
         user,
         password,
@@ -1205,7 +1246,12 @@ fn spawn_agent(
     Ok(child)
 }
 
-fn agent_command(server: &Path, source: &str, account: &Account, names: &keymap::XkbNames) -> Command {
+fn agent_command(
+    server: &Path,
+    source: &str,
+    account: &Account,
+    names: &keymap::XkbNames,
+) -> Command {
     let mut command = Command::new(server);
     command
         .args(["--agent-config-stdin", "--source", source])
@@ -1383,11 +1429,20 @@ mod gnome_integration_tests {
             parse_enabled_extensions("['urp-disable-screensharing@virtualcable.net']"),
             vec!["urp-disable-screensharing@virtualcable.net".to_string()]
         );
-        assert!(parse_enabled_extensions("@as []").is_empty());
-        assert!(parse_enabled_extensions("[]").is_empty());
-        assert!(parse_enabled_extensions("").is_empty());
+        assert_eq!(
+            parse_enabled_extensions("@as []"),
+            [] as [std::string::String; 0]
+        );
+        assert_eq!(
+            parse_enabled_extensions("[]"),
+            [] as [std::string::String; 0]
+        );
+        assert_eq!(parse_enabled_extensions(""), [] as [std::string::String; 0]);
         // A truncated value yields what parses, not a panic.
-        assert_eq!(parse_enabled_extensions("['a@b', '"), vec!["a@b".to_string()]);
+        assert_eq!(
+            parse_enabled_extensions("['a@b', '"),
+            vec!["a@b".to_string()]
+        );
     }
 }
 

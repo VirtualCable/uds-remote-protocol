@@ -117,8 +117,7 @@ impl Displays {
     pub fn ids(&self) -> Vec<u8> {
         self.map
             .read()
-            .map(|m| m.keys().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|m| m.keys().copied().collect())
     }
 
     /// Returns the framebuffer of one display, creating it on first use.

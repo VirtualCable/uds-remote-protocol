@@ -23,11 +23,11 @@ use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
+use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, ImageFormat, KEY_PRESS_EVENT,
     KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
 };
-use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -131,7 +131,10 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
     let root = conn.setup().roots[screen].root;
     let (width, height) = {
         let screen = &conn.setup().roots[screen];
-        (u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels))
+        (
+            u32::from(screen.width_in_pixels),
+            u32::from(screen.height_in_pixels),
+        )
     };
     conn.extension_information(damage::X11_EXTENSION_NAME)
         .context("the X server has no XDamage extension")?;
@@ -209,11 +212,7 @@ pub fn open() -> Result<(X11Capture, X11Injector)> {
 /// straight (non-premultiplied) ARGB32; the wire format wants RGBA and has
 /// no XOR concept for X11 cursors.
 fn fetch_cursor(conn: &RustConnection) -> Option<CapturedCursor> {
-    let image = conn
-        .xfixes_get_cursor_image()
-        .ok()?
-        .reply()
-        .ok()?;
+    let image = conn.xfixes_get_cursor_image().ok()?.reply().ok()?;
     if image.width == 0 || image.height == 0 {
         return None;
     }
@@ -336,7 +335,12 @@ impl X11Capture {
         // group; make the unused byte an opaque alpha.
         let stride = usize::try_from(self.width)? * 4;
         let row = usize::try_from(width)? * 4;
-        for (y, src) in raw.as_chunks::<4>().0.chunks_exact(usize::try_from(width)?).enumerate() {
+        for (y, src) in raw
+            .as_chunks::<4>()
+            .0
+            .chunks_exact(usize::try_from(width)?)
+            .enumerate()
+        {
             let offset = (usize::try_from(rect.top).unwrap_or(0) + y) * stride
                 + usize::try_from(rect.left).unwrap_or(0) * 4;
             let dst = &mut self.frame[offset..offset + row];
@@ -441,7 +445,11 @@ impl InputInjector for X11Injector {
             debug!(scancode, extended, "keycode out of the X11 range; ignored");
             return;
         };
-        let event_type = if down { KEY_PRESS_EVENT } else { KEY_RELEASE_EVENT };
+        let event_type = if down {
+            KEY_PRESS_EVENT
+        } else {
+            KEY_RELEASE_EVENT
+        };
         self.fake_input(event_type, code, 0, 0, "key");
     }
 
@@ -515,13 +523,25 @@ mod tests {
             .expect("reading a frame")
             .expect("a frame within 10 s");
         assert_eq!((frame.width, frame.height), (width, height));
-        assert!(frame.data.chunks_exact(4).all(|pixel| pixel[3] == 0xFF));
+        assert!(
+            frame
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0xFF)
+        );
         let lit = frame
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| pixel[..3] != [0, 0, 0])
             .count();
-        println!("x11 first frame: {lit} non-black pixels of {}", frame.data.len() / 4);
+        println!(
+            "x11 first frame: {lit} non-black pixels of {}",
+            frame.data.len() / 4
+        );
         // Damage must keep flowing after the first frame: moving the pointer
         // redraws the software cursor, so the next frame carries its rects.
         injector.pointer_move(0, 30_000, 30_000);
@@ -540,7 +560,11 @@ mod tests {
         assert_eq!(detents_to_clicks(0), 0);
         assert_eq!(detents_to_clicks(120), 1);
         assert_eq!(detents_to_clicks(240), 2);
-        assert_eq!(detents_to_clicks(30), 1, "a small touchpad delta still scrolls");
+        assert_eq!(
+            detents_to_clicks(30),
+            1,
+            "a small touchpad delta still scrolls"
+        );
         assert_eq!(detents_to_clicks(179), 1);
         assert_eq!(detents_to_clicks(180), 2);
     }

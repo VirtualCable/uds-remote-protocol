@@ -144,6 +144,14 @@ impl VideoEncoder for Vp9Backend {
 /// The ratio is fixed for now; the area policy knobs stay configurable.
 const BW_UP_RATIO: f64 = 2.0;
 
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "rates are non-negative and Rust float-to-integer casts saturate out-of-range values"
+)]
+fn rounded_rate(value: f64) -> u64 {
+    value.round().max(0.0) as u64
+}
+
 /// Smoothing for the JPEG bit-rate EMA. Reacts faster than the area EMA
 /// (0.05): the sample is already a rate over a frame interval, and traffic
 /// bursts are what this trigger exists to catch.
@@ -396,10 +404,10 @@ impl LadderEncoder {
     /// leg. No-op on the MF/NVENC legs (their AQ story, if any, is
     /// backend-specific and not wired yet).
     pub fn set_vp9_aq(&mut self, mode: u32) {
-        if let Vp9Backend::Software(e) = &mut self.vp9 {
-            if let Err(err) = e.set_aq_mode(mode) {
-                tracing::warn!("VP9 AQ mode {mode} rejected: {err}");
-            }
+        if let Vp9Backend::Software(e) = &mut self.vp9
+            && let Err(err) = e.set_aq_mode(mode)
+        {
+            tracing::warn!("VP9 AQ mode {mode} rejected: {err}");
         }
     }
 
@@ -476,6 +484,10 @@ impl LadderEncoder {
 }
 
 impl VideoEncoder for LadderEncoder {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "diff sampling, ladder switching and codec accounting form one ordered pipeline"
+    )]
     fn encode(&mut self, frame: &VideoFrame<'_>) -> Result<EncodedPacket> {
         self.check_dims(frame)?;
 
@@ -509,7 +521,9 @@ impl VideoEncoder for LadderEncoder {
             // the controllers calm and, in High, lets the whole frame go
             // unencoded instead of spending a full VP9 frame on noise.
             if let Some(prev) = self.prev.as_deref() {
-                dirty.retain(|r| rects::rect_has_meaningful_change(prev, frame.data, frame.stride, *r));
+                dirty.retain(|r| {
+                    rects::rect_has_meaningful_change(prev, frame.data, frame.stride, *r)
+                });
             }
             dirty
         };
@@ -686,8 +700,8 @@ impl VideoEncoder for LadderEncoder {
                         {
                             tracing::info!(
                                 target: "ladder",
-                                bps = bps as u64,
-                                burst_rate = burst_rate as u64,
+                                bps = rounded_rate(bps),
+                                burst_rate = rounded_rate(burst_rate),
                                 hot_run = self.burst_hot_run,
                                 dirty_frac = format_args!(
                                     "{:.2}",
@@ -949,7 +963,8 @@ mod tests {
         enc.force_level(Level::High);
         for i in 0..60u8 {
             if i % 2 == 0 {
-                frame = solid(w, h, [200, 100 + i, 50, 255]);
+                let green = if (i / 2) % 2 == 0 { 100 } else { 180 };
+                frame = solid(w, h, [200, green, 50, 255]);
             }
             enc.encode(&vf(w, h, &frame)).unwrap();
             std::thread::sleep(Duration::from_millis(5));
@@ -1082,7 +1097,7 @@ mod tests {
         enc.encode(&vf(w, h, &quiet)).unwrap();
         // Alternate two "video" frames: a static frame only changes once.
         let vid_a = half_changed(w, h, [1, 2, 3, 255], [4, 5, 6, 255]);
-        let vid_b = half_changed(w, h, [1, 2, 3, 255], [6, 5, 4, 255]);
+        let vid_b = half_changed(w, h, [1, 2, 3, 255], [44, 45, 46, 255]);
         let mut vp9 = false;
         for i in 0..300 {
             let f = if i % 2 == 0 { &vid_a } else { &vid_b };
