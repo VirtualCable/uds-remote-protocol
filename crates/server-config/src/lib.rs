@@ -97,6 +97,9 @@ pub struct ServerConfig {
     /// Absent keys keep the defaults; an explicit invalid value is a config
     /// error, never a silent fallback.
     pub limits: LimitsConfig,
+    /// XKB names seeded into Linux headless sessions (`[xkb]` table). Every
+    /// key is optional; see [`XkbConfig`] for the resolution order.
+    pub xkb: XkbConfig,
 }
 
 impl Default for ServerConfig {
@@ -109,8 +112,36 @@ impl Default for ServerConfig {
             broker: None,
             quality: QualityConfig::default(),
             limits: LimitsConfig::default(),
+            xkb: XkbConfig::default(),
         }
     }
+}
+
+/// The `[xkb]` section: XKB names the Linux runner seeds into the headless
+/// sessions it starts (the session layout on X11/GNOME and the keymap of the
+/// agent's virtual keyboard). Every key is optional; each one resolves, in
+/// order, from this section, the `XKB_DEFAULT_*` environment, the system
+/// keyboard configuration (`/etc/default/keyboard`) and finally
+/// `evdev`/`pc105`/`us`.
+///
+/// The installer is expected to fill this in once (from `localectl status`
+/// at install time), so the layout comes from our own configuration instead
+/// of a distribution-specific file read at runtime. The seeded value is only
+/// a default for sessions without their own choice: sources the user picked
+/// always win on top of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct XkbConfig {
+    /// XKB rules set (e.g. `"evdev"`).
+    pub rules: Option<String>,
+    /// Keyboard model (e.g. `"pc105"`).
+    pub model: Option<String>,
+    /// Layout name (e.g. `"es"`, `"us"`, `"de"`).
+    pub layout: Option<String>,
+    /// Layout variant; absent or empty for none.
+    pub variant: Option<String>,
+    /// XKB options; absent or empty for none.
+    pub options: Option<String>,
 }
 
 /// The `[limits]` section (§18.78): hardening caps against untrusted
@@ -1440,6 +1471,29 @@ video_factor = 1.0
             ..QualityConfig::default()
         };
         assert!(q.validate().is_err(), "lo >= hi must fail");
+    }
+
+    #[test]
+    fn parses_an_xkb_section() {
+        let text = format!(
+            r#"
+shared_key = "{KEY_HEX}"
+
+[xkb]
+rules = "evdev"
+model = "pc105"
+layout = "es"
+variant = "nodeadkeys"
+"#
+        );
+        let config: ServerConfig = toml::from_str(&text).expect("parse");
+        assert_eq!(config.xkb.layout.as_deref(), Some("es"));
+        assert_eq!(config.xkb.variant.as_deref(), Some("nodeadkeys"));
+        assert_eq!(config.xkb.options, None);
+        // A config without the section keeps an empty one.
+        let bare: ServerConfig =
+            toml::from_str(&format!("shared_key = \"{KEY_HEX}\"")).expect("parse");
+        assert_eq!(bare.xkb, XkbConfig::default());
     }
 
     #[test]
