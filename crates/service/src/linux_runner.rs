@@ -105,6 +105,9 @@ struct Runner {
     /// `[quality]` section in compact wire form for the session agent
     /// (empty string was a bug: the section never left the runner).
     quality: String,
+    /// XKB names resolved once from `[xkb]`, the environment and the system
+    /// keyboard file; seeded into every session the runner starts.
+    xkb: keymap::XkbNames,
 }
 
 /// Account the session runs as, taken from its compositor's runtime directory.
@@ -440,15 +443,15 @@ fn enable_shell_extension(user: &str, bus_address: &str) {
     }
 }
 
-/// Gives a GNOME session the system's keyboard layout when its user has no
+/// Gives a GNOME session the configured keyboard layout when its user has no
 /// input sources of their own. Headless GNOME starts on "us" regardless of
-/// localectl, and the scancodes the client sends are interpreted with the
-/// session layout — which belongs to the golden image (the admin sets it
-/// with `localectl set-x11-keymap`). Sources the user chose always win.
-fn apply_system_keyboard_layout(user: &str, bus_address: &str) {
-    let names = keymap::system_names();
+/// the system configuration, and the scancodes the client sends are
+/// interpreted with the session layout — which belongs to the golden image
+/// (the installer records it in the `[xkb]` section). Sources the user chose
+/// always win.
+fn apply_system_keyboard_layout(user: &str, bus_address: &str, names: &keymap::XkbNames) {
     let layout = if names.variant.is_empty() {
-        names.layout
+        names.layout.clone()
     } else {
         format!("{}+{}", names.layout, names.variant)
     };
@@ -552,10 +555,16 @@ const X11_SESSIONS: [(&str, &str); 4] = [
     ("startlxde", "LXDE"),
 ];
 
-/// Starts the X desktop of the session and points its keymap at the system's,
-/// so the scancodes the client sends mean the same keys they do on a console.
-/// `preferred` pins the X session when the ticket asked for one.
-fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
+/// Starts the X desktop of the session and points its keymap at the
+/// configured one, so the scancodes the client sends mean the same keys they
+/// do on a console. `preferred` pins the X session when the ticket asked for
+/// one.
+fn start_x11_desktop(
+    account: &Account,
+    marker: &str,
+    preferred: Option<&str>,
+    names: &keymap::XkbNames,
+) {
     let user = account.user.as_str();
     let runtime_dir = account.runtime_dir.to_string_lossy().into_owned();
     let display = account.display.to_string_lossy().into_owned();
@@ -588,7 +597,6 @@ fn start_x11_desktop(account: &Account, marker: &str, preferred: Option<&str>) {
             return;
         }
     }
-    let names = keymap::system_names();
     let mut args = vec![
         "-rules", names.rules.as_str(),
         "-model", names.model.as_str(),
@@ -674,6 +682,7 @@ fn load_runner(options: Options) -> Result<Runner> {
         compositor_config: options.compositor_config,
         server: options.server,
         quality: config.quality.to_wire(),
+        xkb: keymap::resolve_names(&config.xkb),
     })
 }
 
@@ -802,13 +811,18 @@ fn serve_connection(
         && let Some(bus) = &account.bus_address
     {
         enable_shell_extension(&account.user, bus);
-        apply_system_keyboard_layout(&account.user, bus);
+        apply_system_keyboard_layout(&account.user, bus, &runner.xkb);
     }
     if desktop == Desktop::Kde {
         start_kde_desktop(&account, session.marker());
     }
     if desktop == Desktop::X11 {
-        start_x11_desktop(&account, session.marker(), session_desktop.preferred_x11);
+        start_x11_desktop(
+            &account,
+            session.marker(),
+            session_desktop.preferred_x11,
+            &runner.xkb,
+        );
     }
 
     runtime.block_on(stream.send(
@@ -1095,7 +1109,7 @@ fn spawn_agent(
     agent: &AgentConfig,
     socket_fd: libc::c_int,
 ) -> Result<Child> {
-    let mut command = agent_command(&runner.server, desktop.agent_source(), account);
+    let mut command = agent_command(&runner.server, desktop.agent_source(), account, &runner.xkb);
     command.stdin(Stdio::piped());
     let (uid, gid) = (account.uid, account.gid);
     // SAFETY: the closure runs in the forked child before exec and only makes
@@ -1112,7 +1126,7 @@ fn spawn_agent(
     Ok(child)
 }
 
-fn agent_command(server: &Path, source: &str, account: &Account) -> Command {
+fn agent_command(server: &Path, source: &str, account: &Account, names: &keymap::XkbNames) -> Command {
     let mut command = Command::new(server);
     command
         .args(["--agent-config-stdin", "--source", source])
@@ -1126,6 +1140,18 @@ fn agent_command(server: &Path, source: &str, account: &Account) -> Command {
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("RUST_LOG", "debug")
         .current_dir(&account.runtime_dir);
+    // The agent compiles the keymap of its virtual keyboard from these; the
+    // environment wins over the system keyboard file there (see keymap.rs).
+    command
+        .env("XKB_DEFAULT_RULES", &names.rules)
+        .env("XKB_DEFAULT_MODEL", &names.model)
+        .env("XKB_DEFAULT_LAYOUT", &names.layout);
+    if !names.variant.is_empty() {
+        command.env("XKB_DEFAULT_VARIANT", &names.variant);
+    }
+    if !names.options.is_empty() {
+        command.env("XKB_DEFAULT_OPTIONS", &names.options);
+    }
     if source == "x11" {
         command.env("DISPLAY", &account.display);
     } else {
@@ -1847,7 +1873,18 @@ mod spool_tests {
     #[test]
     fn the_agent_gets_a_spool_inside_the_runtime_dir_of_its_account() {
         let account = account_in(Path::new("/run/user/1000"));
-        let command = agent_command(Path::new("/usr/bin/server"), "mutter", &account);
+        let command = agent_command(
+            Path::new("/usr/bin/server"),
+            "mutter",
+            &account,
+            &keymap::XkbNames {
+                rules: "evdev".to_string(),
+                model: "pc105".to_string(),
+                layout: "us".to_string(),
+                variant: String::new(),
+                options: String::new(),
+            },
+        );
         let args: Vec<_> = command.get_args().collect();
         let at = args
             .iter()

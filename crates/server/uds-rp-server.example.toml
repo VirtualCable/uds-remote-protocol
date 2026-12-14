@@ -59,3 +59,18 @@ smartcard = false
 # spool_quota_mb = 256       # storage spool quota; uploads past it are rejected
 # clipboard_max_kb = 1024    # clipboard text cap (wire ceiling stays 8 MiB)
 # input_events_per_sec = 2000 # input injection rate limit (releases always pass)
+
+# [xkb] — XKB names the Linux runner seeds into the headless sessions it
+# starts (session layout on X11/GNOME, keymap of the agent's virtual
+# keyboard). Each key resolves, in order, from this section, the
+# XKB_DEFAULT_* environment, /etc/default/keyboard, and finally
+# evdev/pc105/us. The installer fills this in once from `localectl status`,
+# so the layout lives in our own configuration instead of a
+# distribution-specific file. The seeded value is only a default: sources
+# the user picked in their session always win on top of it.
+# [xkb]
+# rules = "evdev"
+# model = "pc105"
+# layout = "es"
+# variant = ""
+# options = ""

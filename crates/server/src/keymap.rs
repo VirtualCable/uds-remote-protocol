@@ -12,11 +12,12 @@ const KEY_SYSRQ: i32 = 99;
 
 /// XKB names for the keymaps the agent compiles (the virtual keyboard's
 /// uploaded keymap) and for the session layout the runner applies. The
-/// remote layout belongs to the golden image: the admin sets it with
-/// `localectl set-x11-keymap` (Debian stores it in /etc/default/keyboard),
-/// and the scancodes the client sends are interpreted with it. The
-/// `XKB_DEFAULT_*` environment variables win over the file, and "us" is the
-/// final fallback.
+/// remote layout belongs to the golden image: the installer records it in
+/// the `[xkb]` section of the server configuration (from `localectl status`
+/// at install time), and the scancodes the client sends are interpreted
+/// with it. Each name resolves from the `[xkb]` section first, then the
+/// `XKB_DEFAULT_*` environment, then /etc/default/keyboard, and finally
+/// "us" (evdev/pc105) as the last resort.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XkbNames {
     /// XKB rules set ("evdev").
@@ -31,14 +32,27 @@ pub struct XkbNames {
     pub options: String,
 }
 
-/// The system's XKB names: environment first, /etc/default/keyboard next.
+/// The XKB names for a deployment: the `[xkb]` config section first, then
+/// the environment, then /etc/default/keyboard.
 #[must_use]
-pub fn system_names() -> XkbNames {
+pub fn resolve_names(config: &server_config::XkbConfig) -> XkbNames {
     let file = std::fs::read_to_string("/etc/default/keyboard").unwrap_or_default();
-    names_from(&file, |key| std::env::var(key).ok())
+    names_from(config, &file, |key| std::env::var(key).ok())
 }
 
-fn names_from(file: &str, env: impl Fn(&str) -> Option<String>) -> XkbNames {
+/// The system's XKB names without a configuration section: environment
+/// first, /etc/default/keyboard next. Used by the session agent, which the
+/// runner spawns with the resolved names in its `XKB_DEFAULT_*` environment.
+#[must_use]
+pub fn system_names() -> XkbNames {
+    resolve_names(&server_config::XkbConfig::default())
+}
+
+fn names_from(
+    config: &server_config::XkbConfig,
+    file: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> XkbNames {
     let file_value = |key: &str| {
         file.lines()
             .filter_map(|line| line.split_once('='))
@@ -48,18 +62,19 @@ fn names_from(file: &str, env: impl Fn(&str) -> Option<String>) -> XkbNames {
                 (!value.is_empty()).then(|| value.to_string())
             })
     };
-    let pick = |env_key: &str, file_key: &str, fallback: &str| {
-        env(env_key)
-            .filter(|value| !value.is_empty())
+    let non_empty = |value: &Option<String>| value.as_deref().filter(|v| !v.is_empty()).map(str::to_string);
+    let pick = |config_value: &Option<String>, env_key: &str, file_key: &str, fallback: &str| {
+        non_empty(config_value)
+            .or_else(|| env(env_key).filter(|value| !value.is_empty()))
             .or_else(|| file_value(file_key))
             .unwrap_or_else(|| fallback.to_string())
     };
     XkbNames {
-        rules: pick("XKB_DEFAULT_RULES", "XKBRULES", "evdev"),
-        model: pick("XKB_DEFAULT_MODEL", "XKBMODEL", "pc105"),
-        layout: pick("XKB_DEFAULT_LAYOUT", "XKBLAYOUT", "us"),
-        variant: pick("XKB_DEFAULT_VARIANT", "XKBVARIANT", ""),
-        options: pick("XKB_DEFAULT_OPTIONS", "XKBOPTIONS", ""),
+        rules: pick(&config.rules, "XKB_DEFAULT_RULES", "XKBRULES", "evdev"),
+        model: pick(&config.model, "XKB_DEFAULT_MODEL", "XKBMODEL", "pc105"),
+        layout: pick(&config.layout, "XKB_DEFAULT_LAYOUT", "XKBLAYOUT", "us"),
+        variant: pick(&config.variant, "XKB_DEFAULT_VARIANT", "XKBVARIANT", ""),
+        options: pick(&config.options, "XKB_DEFAULT_OPTIONS", "XKBOPTIONS", ""),
     }
 }
 
@@ -121,6 +136,7 @@ fn extended_keycode(scancode: u16) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::{evdev_keycode, names_from};
+    use server_config::XkbConfig;
 
     #[test]
     fn plain_keys_carry_their_evdev_code() {
@@ -156,7 +172,7 @@ mod tests {
     #[test]
     fn the_system_names_come_from_the_keyboard_file() {
         let file = "# comment\nXKBMODEL=\"pc105\"\nXKBLAYOUT=\"es\"\nXKBVARIANT=\"\"\nBACKSPACE=\"guess\"\n";
-        let names = names_from(file, |_| None);
+        let names = names_from(&XkbConfig::default(), file, |_| None);
         assert_eq!(names.model, "pc105");
         assert_eq!(names.layout, "es");
         assert_eq!(names.variant, "");
@@ -166,18 +182,57 @@ mod tests {
     #[test]
     fn the_environment_wins_over_the_keyboard_file() {
         let file = "XKBLAYOUT=\"es\"\n";
-        let names = names_from(file, |key| {
+        let names = names_from(&XkbConfig::default(), file, |key| {
             (key == "XKB_DEFAULT_LAYOUT").then(|| "de".to_string())
         });
         assert_eq!(names.layout, "de");
         // An empty environment value does not override the file.
-        let names = names_from(file, |key| (key == "XKB_DEFAULT_LAYOUT").then(String::new));
+        let names = names_from(&XkbConfig::default(), file, |key| {
+            (key == "XKB_DEFAULT_LAYOUT").then(String::new)
+        });
         assert_eq!(names.layout, "es");
     }
 
     #[test]
     fn without_file_or_environment_the_layout_is_us() {
-        let names = names_from("", |_| None);
+        let names = names_from(&XkbConfig::default(), "", |_| None);
         assert_eq!(names.layout, "us");
+    }
+
+    #[test]
+    fn the_config_section_wins_over_environment_and_file() {
+        let file = "XKBLAYOUT=\"es\"\nXKBMODEL=\"pc104\"\n";
+        let config = XkbConfig {
+            layout: Some("fr".to_string()),
+            ..XkbConfig::default()
+        };
+        let names = names_from(&config, file, |key| {
+            (key == "XKB_DEFAULT_LAYOUT").then(|| "de".to_string())
+        });
+        assert_eq!(names.layout, "fr");
+        // Unset config keys keep resolving through environment and file.
+        assert_eq!(names.model, "pc104");
+        // An empty config value is the same as an absent one.
+        let config = XkbConfig {
+            layout: Some(String::new()),
+            ..XkbConfig::default()
+        };
+        let names = names_from(&config, file, |_| None);
+        assert_eq!(names.layout, "es");
+    }
+
+    #[test]
+    fn the_config_section_needs_no_file_or_environment() {
+        let config = XkbConfig {
+            rules: Some("evdev".to_string()),
+            model: Some("pc105".to_string()),
+            layout: Some("es".to_string()),
+            variant: Some("nodeadkeys".to_string()),
+            options: Some("compose:menu".to_string()),
+        };
+        let names = names_from(&config, "", |_| None);
+        assert_eq!(names.layout, "es");
+        assert_eq!(names.variant, "nodeadkeys");
+        assert_eq!(names.options, "compose:menu");
     }
 }
