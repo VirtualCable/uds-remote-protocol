@@ -2068,6 +2068,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "codec",
+ "pcsc",
  "udscredprov",
  "udsscard-proto",
  "widestring",
@@ -4833,6 +4834,16 @@ dependencies = [
  "windows-core",
  "winres",
  "zeroize",
+]
+
+[[package]]
+name = "udsrp-ifd"
+version = "1.0.0"
+dependencies = [
+ "bindgen 0.73.2",
+ "pkg-config",
+ "tempfile",
+ "udsscard-proto",
 ]
 
 [[package]]

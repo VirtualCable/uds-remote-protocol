@@ -13,6 +13,7 @@ members = [
     "crates/udscredprov",
     "crates/service",
     "crates/udsscard-proto",
+    "crates/udsrp-ifd",
     "crates/vcam",
     "crates/labclient",
     "crates/labtools",

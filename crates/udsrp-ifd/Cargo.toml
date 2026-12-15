@@ -1,0 +1,25 @@
+[package]
+name = "udsrp-ifd"
+description = "UDS Remote Protocol PC/SC Lite virtual smartcard reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+udsscard-proto = { path = "../udsscard-proto" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+bindgen = "0.73.2"
+pkg-config = "0.3"
+
+[lints]
+workspace = true

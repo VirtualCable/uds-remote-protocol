@@ -16,7 +16,7 @@ default = ["opus"]
 # windows-capture adds the heavy capture/pipeline deps; the `windows` crate
 # itself is a permanent cfg(windows) dependency because feature-less modules
 # (secure_pipe, clipboard, ...) use it under plain cfg(windows).
-windows-capture = ["dep:image", "dep:udsscard-proto", "dep:vcam", "codec-mf"]
+windows-capture = ["dep:image", "dep:vcam", "codec-mf"]
 codec-mf = ["codec/codec-mf"]
 codec-nvenc = ["codec/codec-nvenc"]
 vp9 = ["codec/codec-vp9"]
@@ -25,13 +25,12 @@ ladder = ["codec/codec-ladder"]
 opus = ["codec/codec-opus"]
 # Linux Wayland backend: screen capture (xdg-desktop-portal ScreenCast over
 # PipeWire) and input injection (RemoteDesktop portal). Linux-only deps below.
-wayland = ["dep:ashpd", "dep:pipewire", "dep:zbus", "dep:futures-util", "dep:libc"]
+wayland = ["dep:ashpd", "dep:pipewire", "dep:zbus", "dep:futures-util"]
 # Real login into a headless wlroots compositor (PAM + logind), with screen
 # capture and input through the compositor's own protocols: no portal, no
 # consent dialog. Implies `wayland` for the shared keymap/pixel helpers.
 wayland-headless = [
     "wayland",
-    "dep:libc",
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:wayland-protocols-misc",
@@ -41,7 +40,7 @@ wayland-headless = [
 ]
 # X11 backend for desktops without a Wayland session (XFCE, MATE, LXDE...):
 # Xvfb as the display, XShm/XDamage for capture and XTest for input.
-x11 = ["dep:x11rb", "dep:libc", "dep:pipewire"]
+x11 = ["dep:x11rb", "dep:pipewire"]
 
 [dependencies]
 protocol.workspace = true
@@ -58,6 +57,7 @@ getrandom.workspace = true
 serde.workspace = true
 sha2.workspace = true
 toml.workspace = true
+udsscard-proto = { path = "../udsscard-proto" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"], optional = true }
@@ -65,7 +65,7 @@ pipewire = { version = "0.10", features = ["v0_3_44"], optional = true }
 # Defaults off: they add tracing to the lock. proxy for client calls, tokio as ashpd enables it.
 zbus = { version = "6.0.0", default-features = false, features = ["proxy", "tokio"], optional = true }
 futures-util = { version = "0.3", optional = true }
-libc = { version = "0.2", optional = true }
+libc = "0.2"
 wayland-client = { version = "0.31", optional = true }
 # staging carries ext-data-control-v1; older Mutter releases use the private
 # RemoteDesktop D-Bus API, and KWin/wlroots also accept wlr-data-control.
@@ -95,7 +95,6 @@ windows = { workspace = true, features = [
 ] }
 vcam = { path = "../vcam", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
-udsscard-proto = { path = "../udsscard-proto", optional = true }
 
 [dev-dependencies]
 codec = { workspace = true, features = ["codec-vp9"] }

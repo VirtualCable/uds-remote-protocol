@@ -1,6 +1,6 @@
 [package]
 name = "labtools"
-description = "Laboratory control/verification tools for the UDS drivers (udsaudio, udsscard, udscredprov) — Windows only"
+description = "Laboratory control and verification tools for UDS drivers and virtual channels"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,10 @@ anyhow.workspace = true
 [features]
 mf-probe = ["codec/codec-mf"]
 nvenc-probe = ["codec/codec-nvenc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pcsc.workspace = true
+udsscard-proto = { path = "../udsscard-proto" }
 
 [target.'cfg(windows)'.dependencies]
 codec = { workspace = true, optional = true }

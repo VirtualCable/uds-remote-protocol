@@ -1650,6 +1650,10 @@ struct Core {
     printer: Option<crate::printer::PrinterJobs>,
 }
 
+fn smartcard_consent_required(consent: bool) -> bool {
+    !consent
+}
+
 impl Core {
     fn new(
         events: flume::Sender<ClientEvent>,
@@ -1871,7 +1875,7 @@ impl Core {
                     {
                         service.enqueue(msg);
                     } else {
-                        if self.smartcard_consent {
+                        if smartcard_consent_required(self.smartcard_consent) {
                             let _ = emit(&self.events, ClientEvent::SmartcardConsentRequired);
                         }
                         self.scard_out.push(protocol::SmartcardMessage::Error {
@@ -2626,5 +2630,14 @@ mod presentation_order_tests {
         assert_eq!(w.presented, vec![0]);
         assert_eq!(w.avsync_stats.held, 8);
         assert_eq!(w.avsync_stats.skew_avg_ms(), 2_000);
+    }
+}
+
+#[cfg(test)]
+mod smartcard_consent_tests {
+    #[test]
+    fn consent_is_requested_only_while_it_is_not_granted() {
+        assert!(super::smartcard_consent_required(false));
+        assert!(!super::smartcard_consent_required(true));
     }
 }

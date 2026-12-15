@@ -47,6 +47,7 @@ impl StandaloneProvider {
             printer: standalone.channels.printer,
             lock: standalone.channels.lock,
         };
+        tracing::info!(smartcard = channels.smartcard, "standalone channel policy");
         let grant = SessionGrant {
             key,
             credentials,

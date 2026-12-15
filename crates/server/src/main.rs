@@ -108,6 +108,11 @@ struct Args {
     storage: bool,
     /// Smart-card bridge switch (same policy chain).
     smartcard: bool,
+    /// Optional direct-mode smartcard socket path; the fixed default is used
+    /// when the runner has not supplied an inherited descriptor.
+    smartcard_socket: Option<std::path::PathBuf>,
+    /// Listener descriptor inherited from the Linux runner.
+    smartcard_fd: Option<i32>,
     audio_preset: String,
     audio_source: String,
     mic_sink: String,
@@ -177,6 +182,8 @@ fn parse_args() -> Result<Args> {
         clipboard: true,
         storage: true,
         smartcard: true,
+        smartcard_socket: None,
+        smartcard_fd: None,
         audio_preset: "opus-music".to_string(),
         audio_source: "auto".to_string(),
         mic_sink: "null".to_string(),
@@ -381,6 +388,12 @@ fn parse_args() -> Result<Args> {
             "--spool" => args.spool = Some(value.into()),
             "--printer-spool" => args.printer_spool = Some(value.into()),
             "--stats-csv" => args.stats_csv = Some(value.into()),
+            "--smartcard-socket" => args.smartcard_socket = Some(value.into()),
+            "--smartcard-fd" => {
+                let fd = value.parse().context("bad --smartcard-fd")?;
+                anyhow::ensure!(fd >= 0, "--smartcard-fd must be non-negative");
+                args.smartcard_fd = Some(fd);
+            }
             other => bail!("unknown argument: {other}"),
         }
     }
@@ -3012,12 +3025,8 @@ async fn serve_stream<T: ReliableTransport + 'static>(
     // per tick keeps the interleave fair with display/input.
     let mut printer_tick = tokio::time::interval(Duration::from_millis(500));
 
-    // Smartcard (§17): requests originate at the virtual smart card reader
-    // driver (UMDF) through the pipe origin; the router resolves replies by
-    // request_id. Policy-gated (§18.78): a disabled channel never opens the
-    // pipes. When the pipes cannot be hosted (non-Windows, or another
-    // session owns them) the channel stays inert, as with the pre-driver
-    // NullSmartcardRelay.
+    // Smartcard (§17): the platform reader origin talks to the same router.
+    // Policy-gated (§18.78): a disabled channel never opens pipes or sockets.
     let (scard_tx, mut scard_rx) = mpsc::unbounded_channel::<protocol::SmartcardMessage>();
     let scard_router = Arc::new(server::smartcard::SmartcardRouter::new(scard_tx));
     #[cfg(all(windows, feature = "windows-capture"))]
@@ -3028,6 +3037,45 @@ async fn serve_stream<T: ReliableTransport + 'static>(
         )
     } else {
         None
+    };
+    #[cfg(target_os = "linux")]
+    let (_scard_listener, _scard_origin) = if args.smartcard {
+        let mut listener_guard = None;
+        let listener = if let Some(fd) = args.smartcard_fd {
+            // SAFETY: the runner transferred this listener before dropping
+            // privileges; no other object in this agent owns the descriptor.
+            Some(unsafe { server::smartcard_socket::adopt_listener(fd) })
+        } else {
+            let path = args.smartcard_socket.clone().unwrap_or_else(|| {
+                std::path::PathBuf::from(server::smartcard_socket::DEFAULT_SOCKET_PATH)
+            });
+            match server::smartcard_socket::SmartcardListener::bind(path) {
+                Ok(socket) => match socket.try_clone() {
+                    Ok(listener) => {
+                        listener_guard = Some(socket);
+                        Some(listener)
+                    }
+                    Err(error) => {
+                        warn!(%error, "cannot clone the smartcard listener");
+                        None
+                    }
+                },
+                Err(error) => {
+                    warn!(%error, "smartcard socket unavailable; reader stays empty");
+                    None
+                }
+            }
+        };
+        let origin = listener.and_then(|listener| {
+            server::smartcard_socket::UnixOrigin::spawn(
+                listener,
+                server::smartcard::RouterRelay::new(Arc::clone(&scard_router)),
+                tokio::runtime::Handle::current(),
+            )
+        });
+        (listener_guard, origin)
+    } else {
+        (None, None)
     };
 
     // Link-quality state (§12): created on the first MetricsReport, with the
@@ -4950,6 +4998,8 @@ mod encoder_policy_tests {
             clipboard: true,
             storage: true,
             smartcard: true,
+            smartcard_socket: None,
+            smartcard_fd: None,
             audio_preset: "opus-music".to_string(),
             audio_source: "auto".to_string(),
             mic_sink: "null".to_string(),

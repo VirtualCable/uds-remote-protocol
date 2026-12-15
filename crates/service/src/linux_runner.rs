@@ -1000,7 +1000,35 @@ fn serve_connection(
     };
 
     let _spool = SessionSpool(account.spool_dir());
-    let mut child = spawn_agent(runner, desktop, &account, &agent, socket.as_raw_fd())?;
+    let smartcard_listener = if channels.smartcard {
+        match server::smartcard_socket::SmartcardListener::bind(
+            server::smartcard_socket::DEFAULT_SOCKET_PATH,
+        ) {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                warn!(%error, "smartcard listener unavailable; continuing without a reader");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    info!(
+        enabled = channels.smartcard,
+        listening = smartcard_listener.is_some(),
+        "smartcard session listener"
+    );
+    let smartcard_fd = smartcard_listener
+        .as_ref()
+        .map(server::smartcard_socket::SmartcardListener::as_raw_fd);
+    let mut child = spawn_agent(
+        runner,
+        desktop,
+        &account,
+        &agent,
+        socket.as_raw_fd(),
+        smartcard_fd,
+    )?;
     drop(socket);
     let status = wait_for_agent(&mut child, || session.compositor_exited())
         .context("waiting for the session agent")?;
@@ -1228,14 +1256,21 @@ fn spawn_agent(
     account: &Account,
     agent: &AgentConfig,
     socket_fd: libc::c_int,
+    smartcard_fd: Option<libc::c_int>,
 ) -> Result<Child> {
-    let mut command = agent_command(&runner.server, desktop.agent_source(), account, &runner.xkb);
+    let mut command = agent_command(
+        &runner.server,
+        desktop.agent_source(),
+        account,
+        &runner.xkb,
+        smartcard_fd,
+    );
     command.stdin(Stdio::piped());
     let (uid, gid) = (account.uid, account.gid);
     // SAFETY: the closure runs in the forked child before exec and only makes
     // async-signal-safe system calls.
     unsafe {
-        command.pre_exec(move || enter_session(socket_fd, uid, gid));
+        command.pre_exec(move || enter_session(socket_fd, smartcard_fd, uid, gid));
     }
     let mut child = command.spawn().context("starting the session agent")?;
     deliver_agent_config(
@@ -1251,6 +1286,7 @@ fn agent_command(
     source: &str,
     account: &Account,
     names: &keymap::XkbNames,
+    smartcard_fd: Option<libc::c_int>,
 ) -> Command {
     let mut command = Command::new(server);
     command
@@ -1284,6 +1320,11 @@ fn agent_command(
     }
     if let Some(address) = &account.bus_address {
         command.env("DBUS_SESSION_BUS_ADDRESS", address);
+    }
+    if smartcard_fd.is_some() {
+        command
+            .arg("--smartcard-fd")
+            .arg(server::smartcard_socket::INHERITED_FD.to_string());
     }
     command
 }
@@ -2069,19 +2110,25 @@ mod agent_tests {
     }
 }
 
-/// Runs in the forked child: puts the connected socket on fd 3, then drops
-/// root's supplementary groups and switches to the session account. The
-/// switch needs root, so it comes last.
-fn enter_session(fd: libc::c_int, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
+/// Runs in the forked child: puts the connected socket on fd 3 and the
+/// optional smartcard listener on fd 4, then drops root's supplementary groups
+/// and switches to the session account. The switch needs root, so it comes last.
+fn enter_session(
+    fd: libc::c_int,
+    smartcard_fd: Option<libc::c_int>,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+) -> io::Result<()> {
     // SAFETY: only async-signal-safe calls on this process's own descriptors and
     // credentials, in an order where every step but the last still needs root.
     unsafe {
-        let placed = if fd == SOCKET_FD {
-            libc::fcntl(fd, libc::F_SETFD, 0)
-        } else {
-            libc::dup2(fd, SOCKET_FD)
+        let placed = place_descriptor(fd, SOCKET_FD);
+        let listener_placed = match smartcard_fd {
+            Some(fd) => place_descriptor(fd, server::smartcard_socket::INHERITED_FD),
+            None => 0,
         };
         if placed == -1
+            || listener_placed == -1
             || libc::setgroups(0, std::ptr::null()) == -1
             || libc::setgid(gid) == -1
             || libc::setuid(uid) == -1
@@ -2090,6 +2137,17 @@ fn enter_session(fd: libc::c_int, uid: libc::uid_t, gid: libc::gid_t) -> io::Res
         }
     }
     Ok(())
+}
+
+unsafe fn place_descriptor(fd: libc::c_int, target: libc::c_int) -> libc::c_int {
+    // SAFETY: the caller owns both descriptors in the pre-exec child.
+    unsafe {
+        if fd == target {
+            libc::fcntl(fd, libc::F_SETFD, 0)
+        } else {
+            libc::dup2(fd, target)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2125,6 +2183,7 @@ mod spool_tests {
                 variant: String::new(),
                 options: String::new(),
             },
+            None,
         );
         let args: Vec<_> = command.get_args().collect();
         let at = args
@@ -2135,6 +2194,30 @@ mod spool_tests {
             args[at + 1],
             Path::new("/run/user/1000/udsrp-spool-wayland-1")
         );
+    }
+
+    #[test]
+    fn the_agent_gets_the_smartcard_listener_descriptor_when_enabled() {
+        let account = account_in(Path::new("/run/user/1000"));
+        let command = agent_command(
+            Path::new("/usr/bin/server"),
+            "mutter",
+            &account,
+            &keymap::XkbNames {
+                rules: "evdev".to_string(),
+                model: "pc105".to_string(),
+                layout: "us".to_string(),
+                variant: String::new(),
+                options: String::new(),
+            },
+            Some(16),
+        );
+        let args: Vec<_> = command.get_args().collect();
+        let at = args
+            .iter()
+            .position(|arg| *arg == "--smartcard-fd")
+            .expect("--smartcard-fd");
+        assert_eq!(args[at + 1], "4");
     }
 
     #[test]
