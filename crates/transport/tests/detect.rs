@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+// Author: Andres Schumann, aschumann at virtualcable dot es
 
 //! UDP detection end-to-end tests (§4.2): after the TCP handshake the server
 //! offers a UDP leg (`UdpOffer`), the client probes it, and lossy channels
@@ -67,11 +68,25 @@ async fn server_side(
         return;
     }
 
-    let (udp, first) = pending.wait_first(&token).await.unwrap();
     // The datagram leg uses the SAME per-session salt as the stream (§6.1).
     let salt = *stream
         .session_salt()
         .expect("the server handshake sets the session salt");
+    let mut leg = answer_probe(salt, pending, token).await;
+
+    // Then echo one datagram to prove the leg carries real traffic.
+    let mut buf = [0u8; 256];
+    let (ch, n) = leg.recv_into(&mut buf).await.unwrap();
+    leg.send(ch, &buf[..n]).await.unwrap();
+}
+
+/// Waits for the first detection probe on the offered leg and answers it.
+async fn answer_probe(
+    salt: [u8; consts::SESSION_SALT_LENGTH],
+    pending: transport::PendingUdpTransport,
+    token: [u8; consts::TOKEN_LENGTH],
+) -> EncryptedDatagram<transport::UdpTransport> {
+    let (udp, first) = pending.wait_first(&token).await.unwrap();
     let keys = derive_datagram_keys(&ticket(), &salt, &secret()).unwrap();
     let mut leg = EncryptedDatagram::new(udp, &keys.s2c, &keys.c2s, &token);
 
@@ -86,11 +101,7 @@ async fn server_side(
         };
         leg.send(ch, &ack.encode()).await.unwrap();
     }
-
-    // Then echo one datagram to prove the leg carries real traffic.
-    let mut buf = [0u8; 256];
-    let (ch, n) = leg.recv_into(&mut buf).await.unwrap();
-    leg.send(ch, &buf[..n]).await.unwrap();
+    leg
 }
 
 async fn client_stream(addr: SocketAddr) -> EncryptedStream<Box<dyn transport::ReliableTransport>> {
@@ -313,4 +324,83 @@ async fn progress_on_another_channel_is_not_accepted() {
         Ok(_) => panic!("a non-control channel must not be accepted"),
     }
     server.await.unwrap();
+}
+
+/// Serves one detection with UDP offered on `preferred`; returns the port actually bound.
+async fn serve_detection_on(
+    addr_tx: tokio::sync::oneshot::Sender<SocketAddr>,
+    preferred: String,
+) -> u16 {
+    let listener = DirectListener::bind("127.0.0.1:0").await.unwrap();
+    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+
+    let (raw, _) = listener.accept().await.unwrap();
+    let mut stream = EncryptedStream::server_handshake(raw, &secret(), None)
+        .await
+        .unwrap();
+    let (pending, token) = udp_offer(&mut stream, &preferred, &ticket(), &secret())
+        .await
+        .unwrap();
+    let bound = pending.local_addr().unwrap().port();
+    let salt = *stream
+        .session_salt()
+        .expect("the server handshake sets the session salt");
+    let _leg = answer_probe(salt, pending, token).await;
+    bound
+}
+
+#[tokio::test]
+async fn udp_offer_binds_the_preferred_port_when_it_is_free() {
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let free = probe.local_addr().unwrap();
+    drop(probe);
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_detection_on(tx, free.to_string()));
+    let addr = rx.await.unwrap();
+
+    let mut stream = client_stream(addr).await;
+    let leg = udp_detect(
+        &mut stream,
+        addr.ip(),
+        &ticket(),
+        &secret(),
+        micros,
+        3,
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap();
+    assert!(
+        leg.is_some(),
+        "the probe must be answered on the announced port"
+    );
+    assert_eq!(server.await.unwrap(), free.port());
+}
+
+#[tokio::test]
+async fn udp_offer_falls_back_when_the_preferred_port_is_busy() {
+    // Holding the socket makes the preferred bind fail; the offer must still go out.
+    let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let busy_addr = busy.local_addr().unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_detection_on(tx, busy_addr.to_string()));
+    let addr = rx.await.unwrap();
+
+    let mut stream = client_stream(addr).await;
+    let leg = udp_detect(
+        &mut stream,
+        addr.ip(),
+        &ticket(),
+        &secret(),
+        micros,
+        3,
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap();
+    assert!(leg.is_some(), "the fallback port must answer the probe");
+    assert_ne!(server.await.unwrap(), busy_addr.port());
+    drop(busy);
 }

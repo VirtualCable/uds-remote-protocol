@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+// Author: Andres Schumann, aschumann at virtualcable dot es
 
 //! UDP leg detection (§4.2): after the TCP handshake, the server offers a
 //! UDP endpoint and the client probes it. Lossy channels only move to UDP
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use protocol::crypt::{consts, derive_datagram_keys, derive_udp_token};
 use protocol::{ControlMessage, Probe, ProbeAck, channel, compute_rtt};
+use tracing::warn;
 
 use crate::datagram::EncryptedDatagram;
 use crate::error::{Result, TransportError};
@@ -28,6 +30,23 @@ pub struct UdpLeg<T: DatagramTransport> {
     pub initial_rtt_micros: u64,
 }
 
+/// Binds the server's UDP leg on `preferred`, or on an ephemeral port when that
+/// one is busy: a busy port must not end the session. The offer announces the
+/// port that was actually bound, and a client that cannot reach it stays on TCP.
+fn bind_offer_socket(preferred: &str) -> Result<PendingUdpTransport> {
+    match UdpTransport::accept_first(preferred) {
+        Ok(pending) => Ok(pending),
+        Err(err) => {
+            let Ok(mut ephemeral) = preferred.parse::<SocketAddr>() else {
+                return Err(err);
+            };
+            ephemeral.set_port(0);
+            warn!(%err, %preferred, "UDP leg bind failed; using an ephemeral port");
+            UdpTransport::accept_first(&ephemeral.to_string())
+        }
+    }
+}
+
 /// Server side of the detection (§4.2): binds the UDP socket and announces
 /// port + session token over the encrypted control channel.
 ///
@@ -41,7 +60,7 @@ pub async fn udp_offer<T: ReliableTransport>(
     ticket: &[u8; consts::TICKET_LENGTH],
     secret: &[u8; consts::KEY_LENGTH],
 ) -> Result<(PendingUdpTransport, [u8; consts::TOKEN_LENGTH])> {
-    let pending = UdpTransport::accept_first(udp_bind)?;
+    let pending = bind_offer_socket(udp_bind)?;
     // The datagram leg uses the SAME per-session salt as the stream (§6.1),
     // so its keys and its token are unique per session.
     let salt = stream
