@@ -13,11 +13,6 @@ use transport::{
 };
 
 /// Fixed test ticket.
-/// Per-session salt (the server sends a fresh one per handshake).
-fn test_salt() -> [u8; protocol::crypt::consts::SESSION_SALT_LENGTH] {
-    [0x11; protocol::crypt::consts::SESSION_SALT_LENGTH]
-}
-
 fn test_ticket() -> [u8; TICKET_LENGTH] {
     [0x42; TICKET_LENGTH]
 }

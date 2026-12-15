@@ -7,7 +7,7 @@
 //! (`udsscard`, UMDF) and its userland counterpart (the UDS-RP service, or
 //! the `udsscard-ctl` test harness).
 //!
-//! Two named pipes, both created by the userland side:
+//! Windows uses two named pipes, both created by the userland side:
 //!
 //! * **Command pipe** (`CMD_PIPE_NAME`): userland -> driver, fire-and-forget
 //!   card lifecycle commands (inject/eject).
@@ -15,8 +15,12 @@
 //!   synchronous reply per request (APDU transmit). The driver serializes
 //!   requests with a mutex, so at most one is in flight.
 //!
-//! Wire format (both pipes): one byte tag, little-endian u32 payload length,
-//! then payload bytes.
+//! Linux carries the same commands and one in-flight APDU over a single Unix
+//! socket. Its server-to-plugin replies use the distinct `*_UNIX` tags so they
+//! cannot collide with lifecycle commands.
+//!
+//! Wire format: one byte tag, little-endian u32 payload length, then payload
+//! bytes.
 
 use std::io::{self, Read, Write};
 
@@ -93,6 +97,14 @@ pub const IO_RESP_OK: u8 = 1;
 /// (e.g. `SCARD_E_NO_SMARTCARD`), propagated back to the caller of the
 /// driver IOCTL as an error.
 pub const IO_RESP_ERROR: u8 = 2;
+
+/// Unix-socket transmit reply. Unlike the two-pipe Windows transport, the
+/// Unix transport shares one server-to-reader direction for commands and
+/// replies, so response tags must not collide with command tags.
+pub const IO_RESP_OK_UNIX: u8 = 0x81;
+/// Unix-socket failed transmit reply, with the same payload as
+/// [`IO_RESP_ERROR`].
+pub const IO_RESP_ERROR_UNIX: u8 = 0x82;
 
 // ---------------------------------------------------------------------------
 // Framing

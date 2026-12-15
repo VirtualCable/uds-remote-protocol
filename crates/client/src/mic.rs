@@ -181,7 +181,7 @@ impl MicClient {
                 frame_samples,
                 frame_time,
                 clock_start,
-            )
+            );
         });
         info!(
             sample_rate = spec.sample_rate,

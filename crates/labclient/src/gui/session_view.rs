@@ -124,16 +124,6 @@ const SECURE_BANNER_W: f32 = 460.0;
 const SECURE_BANNER_H: f32 = 28.0;
 
 impl SessionView {
-    /// Wires the pieces handed by `client::Session::new`.
-    #[must_use]
-    pub fn new(
-        commands: CommandSender,
-        events: flume::Receiver<ClientEvent>,
-        displays: Displays,
-    ) -> Self {
-        Self::with_consent(commands, events, displays, false, false)
-    }
-
     /// Wires the pieces handed by `client::Session::new` and records the
     /// operator's consent for the camera and the smartcard (§18.78).
     #[must_use]
@@ -216,6 +206,10 @@ impl SessionView {
     }
 
     /// Drains pending session events; returns false when the session is gone.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the event dispatcher intentionally keeps every client event in one match"
+    )]
     pub fn poll_events(&mut self, gpu: &Gpu, window: &Window) -> bool {
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -784,7 +778,9 @@ impl SessionView {
 /// (MobaXterm and other remote/Windows-hosted ones) still paint.
 #[cfg(target_os = "linux")]
 fn hide_cursor_xfixes(window: &Window) {
-    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+    use winit::raw_window_handle::{
+        HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+    };
 
     type HideFn = unsafe extern "C" fn(*mut core::ffi::c_void, core::ffi::c_ulong);
 
@@ -797,14 +793,19 @@ fn hide_cursor_xfixes(window: &Window) {
         return; // Wayland: winit's hide already goes through the compositor.
     };
     unsafe {
-        let lib = libc::dlopen(c"libXfixes.so.3".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        let lib = libc::dlopen(
+            c"libXfixes.so.3".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
         if lib.is_null() {
             return;
         }
         let sym = libc::dlsym(lib, c"XFixesHideCursor".as_ptr());
         if !sym.is_null() {
             let hide: HideFn = core::mem::transmute(sym);
-            let Some(display) = display.display else { return };
+            let Some(display) = display.display else {
+                return;
+            };
             hide(display.as_ptr(), xwindow.window);
         }
     }

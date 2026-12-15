@@ -62,7 +62,12 @@ fn names_from(
                 (!value.is_empty()).then(|| value.to_string())
             })
     };
-    let non_empty = |value: &Option<String>| value.as_deref().filter(|v| !v.is_empty()).map(str::to_string);
+    let non_empty = |value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
     let pick = |config_value: &Option<String>, env_key: &str, file_key: &str, fallback: &str| {
         non_empty(config_value)
             .or_else(|| env(env_key).filter(|value| !value.is_empty()))

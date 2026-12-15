@@ -336,7 +336,7 @@ mod tests {
         // near 0.5 (sampling granularity aside).
         let a = vec![100u8; 64 * 64 * 4];
         let mut b = a.clone();
-        for px in b.chunks_exact_mut(4).take(64 * 32) {
+        for px in b.as_chunks_mut::<4>().0.iter_mut().take(64 * 32) {
             px[0] = px[0].saturating_add(40);
         }
         let f = changed_area_fraction(Some(&a), &b, 64, 64, 64 * 4).expect("prev");
@@ -404,7 +404,7 @@ mod tests {
         let (w, h) = (16usize, 16usize);
         let prev: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
         let mut cur = prev.clone();
-        for px in cur.chunks_exact_mut(4) {
+        for px in cur.as_chunks_mut::<4>().0 {
             px[0] = px[0].saturating_add(2);
         }
         let full = r(0, 0, 16, 16);
@@ -413,6 +413,11 @@ mod tests {
         cur[(2 * w + 4) * 4] = cur[(2 * w + 4) * 4].saturating_add(32);
         assert!(rect_has_meaningful_change(&prev, &cur, w * 4, full));
         // ...but a rect that does not cover it stays clean.
-        assert!(!rect_has_meaningful_change(&prev, &cur, w * 4, r(8, 8, 16, 16)));
+        assert!(!rect_has_meaningful_change(
+            &prev,
+            &cur,
+            w * 4,
+            r(8, 8, 16, 16)
+        ));
     }
 }

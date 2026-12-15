@@ -47,6 +47,7 @@ impl StandaloneProvider {
             printer: standalone.channels.printer,
             lock: standalone.channels.lock,
         };
+        tracing::info!(smartcard = channels.smartcard, "standalone channel policy");
         let grant = SessionGrant {
             key,
             credentials,
@@ -54,7 +55,7 @@ impl StandaloneProvider {
                 width: standalone.width,
                 height: standalone.height,
                 fps: standalone.fps,
-                fixed: false,
+                fixed: standalone.resolution.is_some(),
             }),
             video: Some(VideoPolicy {
                 preset: Some(standalone.preset.clone()),
@@ -156,5 +157,21 @@ mod tests {
         let provider = StandaloneProvider::new(&config()).unwrap();
         let ticket = server_config::ticket_bytes("lab-ticket.zzz");
         assert!(provider.start(&ticket, "127.0.0.1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn configured_resolution_is_fixed_in_the_session_grant() {
+        let mut config = config();
+        config
+            .standalone
+            .as_mut()
+            .expect("standalone config")
+            .resolution = Some("1920x1080".to_string());
+        let provider = StandaloneProvider::new(&config).unwrap();
+        let ticket = server_config::ticket_bytes("lab-ticket");
+        let grant = provider.start(&ticket, "127.0.0.1").await.unwrap();
+        let display = grant.display.expect("display policy");
+        assert!(display.fixed);
+        assert_eq!((display.width, display.height), (1920, 1080));
     }
 }

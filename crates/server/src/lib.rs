@@ -38,12 +38,16 @@ pub mod fps;
 ))]
 pub mod handoff;
 pub mod input;
+#[cfg(target_os = "linux")]
+pub mod keymap;
 pub mod mic;
 #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
 pub mod mic_pipewire;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod mic_uds;
 pub mod pacer;
+#[cfg(target_os = "linux")]
+pub(crate) mod pointer;
 pub mod printer;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod secure_helper;
@@ -59,12 +63,10 @@ pub mod sessionfx;
 pub mod smartcard;
 #[cfg(all(windows, feature = "windows-capture"))]
 pub mod smartcard_pipe;
+#[cfg(target_os = "linux")]
+pub mod smartcard_socket;
 pub mod storage;
 pub mod synthetic;
-#[cfg(target_os = "linux")]
-pub mod keymap;
-#[cfg(target_os = "linux")]
-pub(crate) mod pointer;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
 #[cfg(all(target_os = "linux", feature = "x11"))]

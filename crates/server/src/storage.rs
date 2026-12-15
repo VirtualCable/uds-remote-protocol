@@ -801,7 +801,7 @@ mod tests {
         assert!(committed > 0, "the bound must not block every upload");
         let files = fs::read_dir(dir.path()).expect("dir").flatten().count();
         assert!(files as u64 <= MAX_SPOOL_FILES);
-        assert_eq!(files as u32, committed);
+        assert_eq!(u32::try_from(files), Ok(committed));
     }
 
     #[test]

@@ -489,6 +489,7 @@ impl FrameDecoder {
 impl Credentials {
     /// An empty domain makes LogonUI reject a valid local account (0xC000006D),
     /// so a broker set without a domain logs on against the local accounts.
+    #[must_use]
     pub fn with_local_domain_if_empty(mut self) -> Self {
         if self.domain.is_empty() {
             self.domain = ".".to_string();
@@ -499,6 +500,7 @@ impl Credentials {
 
 /// Credentials the provider should get: the session's own set (interactive or
 /// broker-sent) wins over the lab fallback file.
+#[must_use]
 pub fn pick_credentials(
     session: Option<Credentials>,
     lab_file: Option<Credentials>,
@@ -518,6 +520,7 @@ pub struct ProviderClearGate {
 
 impl ProviderClearGate {
     /// Creates a gate with no requests pending.
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             requested: AtomicU64::new(0),

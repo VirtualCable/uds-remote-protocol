@@ -3,28 +3,30 @@
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
 
-//! Control/verification utility for the UDS virtual smart card reader
-//! driver (`udsscard`, UMDF). Windows-only.
+//! Control/verification utility for the UDS virtual smartcard readers.
 //!
 //! Subcommands:
 //!
 //! - `run [--atr HEX] [--no-auto-inject]`: play the service side of the
-//!   driver IPC — create the command and IO pipes, wait for the driver,
-//!   auto-inject the fake card (unless `--no-auto-inject`), answer every
+//!   driver IPC, auto-inject the fake card unless disabled, answer every
 //!   TRANSMIT with `6D 00`, and accept stdin commands `inject`, `eject`,
-//!   `quit`.
+//!   `quit`. Windows uses the UMDF named pipes; Linux uses the PC/SC Unix
+//!   socket.
 
+#[cfg(target_os = "linux")]
+#[path = "udsscard-ctl/linux.rs"]
+mod imp;
 #[cfg(windows)]
 #[path = "udsscard-ctl/imp.rs"]
 mod imp;
 
 fn main() -> anyhow::Result<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         imp::run()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
-        anyhow::bail!("udsscard-ctl only runs on Windows: it talks to the udsscard UMDF driver")
+        anyhow::bail!("udsscard-ctl only supports Windows and Linux")
     }
 }

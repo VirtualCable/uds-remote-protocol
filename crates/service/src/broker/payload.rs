@@ -260,7 +260,10 @@ impl TicketPayload {
         );
         if let Some(desktop) = &payload.desktop {
             anyhow::ensure!(
-                desktop.len() <= 64 && desktop.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                desktop.len() <= 64
+                    && desktop
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
                 "ticket desktop {desktop:?} is not a short desktop name"
             );
         }
@@ -353,7 +356,6 @@ mod tests {
             webcam: false,
             printer: true,
             lock: true, // lock travels as allow_lock, not in the mask
-            ..ChannelPolicy::default()
         };
         assert_eq!(
             policy.to_mask(),
@@ -399,7 +401,11 @@ mod tests {
         let grant = SessionGrant::from_payload(payload, [0x73; 32], None);
         assert_eq!(grant.desktop.as_deref(), Some("kde"));
         let payload = TicketPayload::from_json(r#"{"version": 1}"#).expect("valid payload");
-        assert!(SessionGrant::from_payload(payload, [0x73; 32], None).desktop.is_none());
+        assert!(
+            SessionGrant::from_payload(payload, [0x73; 32], None)
+                .desktop
+                .is_none()
+        );
         // A desktop value is validated for shape, not for meaning: an unknown
         // name is the runner's fallback case, never a payload error.
         assert!(TicketPayload::from_json(r#"{"version": 1, "desktop": "gnoem"}"#).is_ok());

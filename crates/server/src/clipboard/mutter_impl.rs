@@ -205,7 +205,9 @@ async fn set_selection(connection: &Connection, path: &OwnedObjectPath) -> Resul
 }
 
 fn mime_types(value: OwnedVariant) -> Result<Vec<String>> {
-    let wrapped = value.try_clone().context("cloning the mime-types variant")?;
+    let wrapped = value
+        .try_clone()
+        .context("cloning the mime-types variant")?;
     if let Ok(mimes) = Vec::<String>::try_from(value) {
         Ok(mimes)
     } else {

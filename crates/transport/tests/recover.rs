@@ -46,7 +46,7 @@ async fn echo_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<Com
                 }
             }
             stored = Some(transport::StoredSession {
-                ticket: stream.peer_hello().map(|h| h.ticket).unwrap_or([0; 48]),
+                ticket: stream.peer_hello().map_or([0; 48], |h| h.ticket),
                 session_salt: stream.session_salt().copied().unwrap_or([0; 32]),
                 seqs: stream.seqs(),
             });

@@ -58,7 +58,10 @@ impl PcscBackend {
 
 impl SmartcardIntegration for PcscBackend {
     fn establish_context(&self, _scope: u32) -> Result<ScardContext, u32> {
-        let pcsc_ctx = pcsc::Context::establish(pcsc::Scope::System).map_err(pcsc_error_to_u32)?;
+        let pcsc_ctx = pcsc::Context::establish(pcsc::Scope::System).map_err(|error| {
+            tracing::warn!(?error, "PC/SC EstablishContext failed in the dispatcher");
+            pcsc_error_to_u32(error)
+        })?;
         let sc_ctx = ScardContext::new();
         self.registry
             .contexts
@@ -390,6 +393,12 @@ impl SmartcardIntegration for PcscBackend {
     }
 
     fn is_available(&self) -> bool {
-        pcsc::Context::establish(pcsc::Scope::System).is_ok()
+        match pcsc::Context::establish(pcsc::Scope::System) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(?error, "PC/SC availability probe failed");
+                false
+            }
+        }
     }
 }

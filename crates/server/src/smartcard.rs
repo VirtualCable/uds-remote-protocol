@@ -5,9 +5,9 @@
 
 //! Smartcard channel, server side (§17): the request-origin plumbing.
 //!
-//! The real origin of smartcard requests will be the virtual smart card
-//! reader driver (UMDF; TODO doc/plan §17 — plug it in here when it
-//! exists). Until then [`NullSmartcardRelay`] keeps the channel inert.
+//! Request origins are the Windows UMDF reader and the Linux PC/SC Lite
+//! Unix-socket reader. [`NullSmartcardRelay`] keeps the channel inert when no
+//! origin is available or policy disables it.
 //!
 //! The pieces:
 //!
@@ -49,9 +49,8 @@ pub const GSC_TIMEOUT_MARGIN: Duration = Duration::from_secs(5);
 /// Failure of one relayed smartcard call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RelayError {
-    /// No request origin exists yet (the virtual reader driver is not
-    /// built, §17): the channel is inert.
-    #[error("smartcard: no request origin (virtual reader driver not built, §17)")]
+    /// No request origin is available or policy disabled the channel.
+    #[error("smartcard: no request origin available")]
     Unavailable,
     /// The client did not answer within the operation's timeout.
     #[error("smartcard: request timed out")]

@@ -80,7 +80,8 @@ pub fn open(options: &WaylandOptions) -> Result<WaylandSession> {
     let (mut start, commands) = portal::open(&options.restore_token_path)?;
     let slot = FrameSlot::new();
     let cursor = capture::CursorSlot::new();
-    let pipewire = PipeWireCapture::start(start.remote, start.stream, slot.clone(), cursor.clone())?;
+    let pipewire =
+        PipeWireCapture::start(start.remote, start.stream, slot.clone(), cursor.clone())?;
     let (width, height) = slot
         .wait_geometry(FORMAT_TIMEOUT)
         .context("the screen stream did not negotiate a format within 20 s")?;
@@ -191,7 +192,12 @@ mod tests {
         assert_eq!((frame.width, frame.height), (width, height));
         assert_eq!(frame.data.len(), frame.stride * frame.height as usize);
         assert!(
-            frame.data.chunks_exact(4).all(|pixel| pixel[3] == 0xFF),
+            frame
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 0xFF),
             "frames must come out opaque"
         );
     }

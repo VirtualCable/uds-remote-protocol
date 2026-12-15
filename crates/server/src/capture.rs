@@ -190,8 +190,6 @@ pub fn mask_shape_to_rgba(
                     let (blue, green, red) = (pixel[0], pixel[1], pixel[2]);
                     let alpha = match kind {
                         MaskShapeKind::MaskedColor => match pixel[3] {
-                            // RGB replaces the screen pixel.
-                            0x00 => 255,
                             // RGB XORs the screen pixel. A BLACK XOR is a
                             // no-op (x ^ 0 == x): emit it as transparent, NOT
                             // as an XOR pixel — the client approximates XOR
@@ -523,7 +521,7 @@ mod tests {
         let buf = vec![0, 255, 0, 0x00];
         let cur = mask_shape_to_rgba(MaskShapeKind::MaskedColor, 1, 1, 4, 0, 0, &buf).unwrap();
         assert_eq!(cur.rgba, vec![0, 255, 0, 255]);
-        assert!(cur.xor_mask.is_empty());
+        assert_eq!(cur.xor_mask, [] as [u8; 0]);
     }
 
     #[test]

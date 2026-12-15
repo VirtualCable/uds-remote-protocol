@@ -349,8 +349,8 @@ impl VideoDecoder for OpenH264Decoder {
             return Err(CodecError::Malformed);
         }
         // §18.78: hard ceiling on decoded geometry before any plane copy.
-        if buf.iWidth as u32 > crate::video::MAX_DECODE_DIM
-            || buf.iHeight as u32 > crate::video::MAX_DECODE_DIM
+        if buf.iWidth.cast_unsigned() > crate::video::MAX_DECODE_DIM
+            || buf.iHeight.cast_unsigned() > crate::video::MAX_DECODE_DIM
         {
             return Err(CodecError::Malformed);
         }

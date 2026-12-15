@@ -241,7 +241,8 @@ pub fn open(_runtime_dir: &Path) -> Result<(KwinCapture, KwinInjector)> {
         if Instant::now() >= deadline {
             bail!("the KWin screen stream did not start in time");
         }
-        conn.flush().context("cannot ask KWin for the screen stream")?;
+        conn.flush()
+            .context("cannot ask KWin for the screen stream")?;
         queue
             .roundtrip(&mut state)
             .context("the KWin screen stream did not answer")?;
