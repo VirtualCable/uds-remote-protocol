@@ -2770,9 +2770,9 @@ async fn serve_stream<T: ReliableTransport + 'static>(
     // The guard restores the user's settings on session end.
     let _effects_guard = server::sessionfx::VisualEffectsGuard::apply(args.wallpaper_off);
 
-    let mut udp_bind = args.bind;
-    udp_bind.set_port(0);
-    let (pending, token) = udp_offer(&mut stream, &udp_bind.to_string(), ticket, key).await?;
+    // The tunnel relays datagrams to the port the ticket names, which is the
+    // agent's TCP port, so the UDP leg listens on that same port.
+    let (pending, token) = udp_offer(&mut stream, &args.bind.to_string(), ticket, key).await?;
 
     let clock_start = Instant::now();
     let udp = match tokio::time::timeout(Duration::from_secs(3), pending.wait_first(&token)).await {
