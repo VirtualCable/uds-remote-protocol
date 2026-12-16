@@ -30,8 +30,9 @@ use anyhow::{Context, Result, bail};
 use protocol::service_ipc::{AgentConfig, HandoffInfo, encode_agent_config};
 use server::wayland::keymap;
 use server::wayland::login::{
-    DBUS_SHADOW_DIR, Desktop, SESSION_MARKER, SessionRequest, UserSession, end_orphaned_sessions,
-    free_x11_display, run_as_user, spawn_as_user, unique_socket_name,
+    DBUS_SHADOW_DIR, Desktop, GNOME_SESSIONS_DIR, SESSION_MARKER, SessionRequest, UserSession,
+    end_orphaned_sessions, free_x11_display, gnome_session_name, run_as_user, spawn_as_user,
+    unique_socket_name,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -64,25 +65,34 @@ const SHELL_EXTENSION_METADATA: &str = r#"{
   "uuid": "urp-disable-screensharing@virtualcable.net",
   "name": "UDS-RP: disable screen-sharing indicator",
   "description": "Hides and neutralizes GNOME Shell's screen-sharing stop indicator so the local user cannot kill the remote session.",
-  "shell-version": ["47", "48"],
+  "shell-version": ["47", "48", "49", "50"],
   "version": 1
 }
 "#;
-const SHELL_EXTENSION_JS: &str = "import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+const SHELL_EXTENSION_JS: &str = "import GLib from 'gi://GLib';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {ScreenSharingIndicator} from 'resource:///org/gnome/shell/ui/status/remoteAccess.js';
 
 export default class UrpDisableScreenSharing {
     enable() {
+        // Only the sessions the runner starts are neutralized: a local session of the same account keeps its own controls.
+        const session = GLib.getenv('UDSRP_SESSION');
+        if (!session)
+            return;
         this._origSync = ScreenSharingIndicator.prototype._sync;
         this._origStop = ScreenSharingIndicator.prototype._stopSharing;
         ScreenSharingIndicator.prototype._sync = function () { this.hide(); };
         ScreenSharingIndicator.prototype._stopSharing = function () {};
         Main.panel.statusArea['screenSharing']?.hide();
+        this._neutralized = true;
     }
 
     disable() {
+        if (!this._neutralized)
+            return;
         ScreenSharingIndicator.prototype._sync = this._origSync;
         ScreenSharingIndicator.prototype._stopSharing = this._origStop;
+        this._neutralized = false;
     }
 }
 ";
@@ -280,10 +290,23 @@ fn x11_session(preferred: Option<&str>) -> Option<&'static (&'static str, &'stat
         .or_else(|| X11_SESSIONS.iter().find(|entry| installed(entry)))
 }
 
-/// Whether this host can serve `desktop`: its compositor binary exists and,
-/// for the X family, at least one X session is installed.
-fn desktop_servable(desktop: Desktop, compositor: &Path, preferred_x11: Option<&str>) -> bool {
-    compositor.exists() && (desktop != Desktop::X11 || x11_session(preferred_x11).is_some())
+/// Whether this host can serve `desktop`: its compositor binary exists and the
+/// session it needs is installed. The X family needs an X session; GNOME needs the
+/// session file gnome-session starts, which `sessions_dir` holds.
+fn desktop_servable(
+    desktop: Desktop,
+    compositor: &Path,
+    preferred_x11: Option<&str>,
+    sessions_dir: &Path,
+) -> bool {
+    let session_installed = match desktop {
+        Desktop::X11 => x11_session(preferred_x11).is_some(),
+        Desktop::Gnome => sessions_dir
+            .join(format!("{}.session", gnome_session_name(sessions_dir)))
+            .exists(),
+        _ => true,
+    };
+    compositor.exists() && session_installed
 }
 
 /// Resolves the desktop of one connection: the ticket's choice when this
@@ -322,7 +345,12 @@ fn resolve_session_desktop(runner: &Runner, ticket: Option<&str>) -> Result<Sess
         } else {
             PathBuf::from(desktop.default_compositor())
         };
-        if desktop_servable(desktop, &compositor, preferred_x11) {
+        if desktop_servable(
+            desktop,
+            &compositor,
+            preferred_x11,
+            Path::new(GNOME_SESSIONS_DIR),
+        ) {
             info!(
                 ?desktop,
                 ticket = ticket.unwrap_or("-"),
@@ -813,8 +841,8 @@ fn accept_loop(runner: &Arc<Runner>) -> Result<()> {
             .context("accepting a connection")?;
         info!(%peer, "connection accepted");
         let socket = socket.into_std().context("detaching the accepted socket")?;
-        // Served on this thread: pam_loginuid writes /proc/self/loginuid, and
-        // that write fails from a worker thread.
+        // Served on this thread, one connection at a time: the PAM helper of each
+        // login is a child of this process and is reaped before the next login.
         if let Err(err) = serve_connection(socket, peer, runner) {
             warn!(%peer, error = %format!("{err:#}"), "connection ended without a session");
         }
@@ -1030,10 +1058,10 @@ fn serve_connection(
         smartcard_fd,
     )?;
     drop(socket);
-    let status = wait_for_agent(&mut child, || session.compositor_exited())
-        .context("waiting for the session agent")?;
-    info!(%peer, user = %account.user, ?status, "session ended");
+    let status = wait_for_agent(&mut child, || session.compositor_exited());
     drop(session);
+    let status = status.context("waiting for the session agent")?;
+    info!(%peer, user = %account.user, ?status, "session ended");
     Ok(())
 }
 
@@ -1454,6 +1482,47 @@ fn stop_agent(child: &mut Child) -> io::Result<()> {
         std::thread::sleep(AGENT_POLL);
     }
     child.kill()
+}
+
+#[cfg(test)]
+mod servable_desktop_tests {
+    use std::fs;
+
+    use super::{Desktop, desktop_servable};
+
+    #[test]
+    fn gnome_is_servable_with_the_session_file_of_its_host() {
+        let compositor = std::env::current_exe().expect("test binary");
+        let empty = tempfile::tempdir().expect("tempdir");
+        assert!(!desktop_servable(
+            Desktop::Gnome,
+            &compositor,
+            None,
+            empty.path()
+        ));
+        assert!(desktop_servable(
+            Desktop::Sway,
+            &compositor,
+            None,
+            empty.path()
+        ));
+        let debian = tempfile::tempdir().expect("tempdir");
+        fs::write(debian.path().join("gnome.session"), "").expect("gnome.session");
+        assert!(desktop_servable(
+            Desktop::Gnome,
+            &compositor,
+            None,
+            debian.path()
+        ));
+        let ubuntu = tempfile::tempdir().expect("tempdir");
+        fs::write(ubuntu.path().join("ubuntu.session"), "").expect("ubuntu.session");
+        assert!(desktop_servable(
+            Desktop::Gnome,
+            &compositor,
+            None,
+            ubuntu.path()
+        ));
+    }
 }
 
 #[cfg(test)]
