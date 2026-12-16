@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use protocol::crypt::{consts, derive_datagram_keys, derive_udp_token};
 use protocol::{ControlMessage, Probe, ProbeAck, channel, compute_rtt};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::datagram::EncryptedDatagram;
 use crate::error::{Result, TransportError};
@@ -40,11 +40,22 @@ fn bind_offer_socket(preferred: &str) -> Result<PendingUdpTransport> {
             let Ok(mut ephemeral) = preferred.parse::<SocketAddr>() else {
                 return Err(err);
             };
+            if !is_busy_port(&err, ephemeral.port()) {
+                return Err(err);
+            }
             ephemeral.set_port(0);
-            warn!(%err, %preferred, "UDP leg bind failed; using an ephemeral port");
-            UdpTransport::accept_first(&ephemeral.to_string())
+            warn!(%err, %preferred, "UDP leg port is busy; using an ephemeral port");
+            let pending = UdpTransport::accept_first(&ephemeral.to_string())?;
+            info!(bound = %pending.local_addr()?, "UDP leg bound on an ephemeral port");
+            Ok(pending)
         }
     }
+}
+
+/// Only a busy fixed port moves the leg to an ephemeral one. Other bind
+/// failures (a non-local address, missing permissions) are reported as is.
+fn is_busy_port(err: &TransportError, port: u16) -> bool {
+    port != 0 && matches!(err, TransportError::Io(io) if io.kind() == std::io::ErrorKind::AddrInUse)
 }
 
 /// Server side of the detection (§4.2): binds the UDP socket and announces
@@ -210,5 +221,20 @@ async fn await_udp_offer<T: ReliableTransport>(
             ControlMessage::SessionProgress { stage } => on_progress(stage),
             other => return Err(TransportError::UnexpectedMessage(format!("{other:?}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn only_a_busy_fixed_port_falls_back() {
+        let busy = TransportError::Io(Error::from(ErrorKind::AddrInUse));
+        assert!(is_busy_port(&busy, 14433));
+        assert!(!is_busy_port(&busy, 0));
+        let not_local = TransportError::Io(Error::from(ErrorKind::AddrNotAvailable));
+        assert!(!is_busy_port(&not_local, 14433));
     }
 }
