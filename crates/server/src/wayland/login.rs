@@ -15,13 +15,14 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, ExitStatus, Output, Stdio};
 use std::ptr;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,9 @@ const PAM_SERVICE: &str = "login";
 
 /// How long a compositor gets to exit after SIGTERM before it is killed.
 const COMPOSITOR_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many times the sweep of a session's processes repeats: a process that a victim
+/// starts while a round runs is only caught by the next one.
+const SWEEP_ROUNDS: usize = 3;
 
 /// Environment variable that tags every process of one session.
 /// Environment variable tagging every process of a session, so the runner can
@@ -97,6 +101,7 @@ mod libpam {
         pub fn pam_setcred(handle: *mut Handle, flags: c_int) -> c_int;
         pub fn pam_open_session(handle: *mut Handle, flags: c_int) -> c_int;
         pub fn pam_close_session(handle: *mut Handle, flags: c_int) -> c_int;
+        pub fn pam_putenv(handle: *mut Handle, name_value: *const c_char) -> c_int;
         pub fn pam_getenvlist(handle: *mut Handle) -> *mut *mut c_char;
         pub fn pam_get_item(
             handle: *mut Handle,
@@ -129,18 +134,64 @@ const WLROOTS_ENV: [(&str, &str); 3] = [
     ("WLR_RENDERER", "pixman"),
     ("LIBSEAT_BACKEND", "noop"),
 ];
-/// Prefix of the name of the socket GNOME Shell listens on. Each session adds its
-/// own marker, so no two sessions share a name.
-const GNOME_SOCKET_PREFIX: &str = "gnome-desk";
-/// Environment of a GNOME Shell session on the Wayland backend. `XDG_DATA_DIRS` is
-/// not here: it is built from the PAM value by `merged_data_dirs`.
-const GNOME_ENV: [(&str, &str); 5] = [
-    ("XDG_CURRENT_DESKTOP", "GNOME"),
-    ("XDG_SESSION_DESKTOP", "gnome"),
+/// Where gnome-session finds the session files it can start.
+pub const GNOME_SESSIONS_DIR: &str = "/usr/share/gnome-session/sessions";
+/// Longest wait for logind to make a new GNOME session the display of its user.
+const DISPLAY_WAIT: Duration = Duration::from_secs(15);
+/// Longest single `loginctl` query while that wait runs.
+const DISPLAY_PROBE_WAIT: Duration = Duration::from_secs(5);
+/// Shortest query worth starting while that wait runs: less than this is left to the
+/// deadline.
+const DISPLAY_MIN_PROBE: Duration = Duration::from_millis(100);
+/// Environment of a gnome-session GNOME session on the Wayland backend, for the
+/// `ubuntu` session: the desktop is `ubuntu:GNOME`. `XDG_DATA_DIRS` is not here:
+/// it is built from the PAM value by `merged_data_dirs`.
+const GNOME_ENV: [(&str, &str); 6] = [
+    ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME"),
+    ("XDG_SESSION_DESKTOP", "ubuntu"),
+    ("DESKTOP_SESSION", "ubuntu"),
     ("XDG_SESSION_TYPE", "wayland"),
     ("GDK_BACKEND", "wayland"),
     ("XDG_MENU_PREFIX", "gnome-"),
 ];
+/// The same environment for the `gnome` session, which Debian installs instead.
+const GNOME_ENV_DEBIAN: [(&str, &str); 6] = [
+    ("XDG_CURRENT_DESKTOP", "GNOME"),
+    ("XDG_SESSION_DESKTOP", "gnome"),
+    ("DESKTOP_SESSION", "gnome"),
+    ("XDG_SESSION_TYPE", "wayland"),
+    ("GDK_BACKEND", "wayland"),
+    ("XDG_MENU_PREFIX", "gnome-"),
+];
+
+/// The session gnome-session starts on this host: Ubuntu's `ubuntu` session when its
+/// session file is installed, Debian's `gnome` session when only that one is.
+/// Ubuntu's file lists the GNOME Shell components of Ubuntu's desktop.
+#[must_use]
+pub fn gnome_session_name(sessions_dir: &Path) -> &'static str {
+    let installed = |name: &str| sessions_dir.join(format!("{name}.session")).exists();
+    if !installed("ubuntu") && installed("gnome") {
+        "gnome"
+    } else {
+        "ubuntu"
+    }
+}
+
+/// The `--session=` flag of this host's GNOME session.
+fn gnome_session_flag() -> &'static str {
+    match gnome_session_name(Path::new(GNOME_SESSIONS_DIR)) {
+        "gnome" => "--session=gnome",
+        _ => "--session=ubuntu",
+    }
+}
+
+/// Environment of this host's GNOME session, see [`gnome_session_name`].
+fn gnome_env() -> &'static [(&'static str, &'static str)] {
+    match gnome_session_name(Path::new(GNOME_SESSIONS_DIR)) {
+        "gnome" => &GNOME_ENV_DEBIAN,
+        _ => &GNOME_ENV,
+    }
+}
 /// Prefix of the name of the socket KWin listens on. Each session adds its own
 /// marker, so no two sessions share a name.
 const KWIN_SOCKET_PREFIX: &str = "kwin-urp";
@@ -204,7 +255,7 @@ impl Desktop {
     pub fn default_compositor(self) -> &'static str {
         match self {
             Self::Sway => "/usr/bin/sway",
-            Self::Gnome => "/usr/bin/gnome-shell",
+            Self::Gnome => "/usr/bin/gnome-session",
             Self::Kde => "/usr/bin/kwin_wayland",
             Self::X11 => "/usr/bin/Xvfb",
         }
@@ -222,8 +273,9 @@ impl Desktop {
     }
 
     /// Arguments for the compositor. Sway reads its config file when one is
-    /// given. GNOME Shell and KWin listen on `socket`, a name the caller makes
-    /// unique with [`unique_socket_name`].
+    /// given. GNOME runs its session through gnome-session, which names the
+    /// socket itself. KWin listens on `socket`, a name the caller makes unique
+    /// with [`unique_socket_name`].
     #[must_use]
     pub fn compositor_args<'a>(
         self,
@@ -233,12 +285,7 @@ impl Desktop {
         match (self, config) {
             (Self::Sway, Some(path)) => vec!["--config", path],
             (Self::Sway, None) => Vec::new(),
-            (Self::Gnome, _) => vec![
-                "--wayland",
-                "--no-x11",
-                "--wayland-display",
-                socket.unwrap_or(GNOME_SOCKET_PREFIX),
-            ],
+            (Self::Gnome, _) => vec![gnome_session_flag()],
             // --virtual alone defaults the headless output to 1024x768; pin
             // the same 1920x1080 the X11 path uses so the aspect matches.
             (Self::Kde, _) => vec![
@@ -271,28 +318,27 @@ impl Desktop {
     pub fn compositor_env(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Sway => &WLROOTS_ENV,
-            Self::Gnome => &GNOME_ENV,
+            Self::Gnome => gnome_env(),
             Self::Kde => &KDE_ENV,
             Self::X11 => &X11_ENV,
         }
     }
 
-    /// Whether the session gets a private session bus. GNOME Shell, KWin, the
-    /// X desktops and their services talk over it, and the agent reaches them
-    /// through it.
+    /// Whether the session gets a private session bus. KWin, the X desktops and
+    /// their services talk over it, and the agent reaches them through it. GNOME
+    /// runs on the user's own bus instead, where its session manager lives.
     #[must_use]
     pub fn needs_session_bus(self) -> bool {
-        matches!(self, Self::Gnome | Self::Kde | Self::X11)
+        matches!(self, Self::Kde | Self::X11)
     }
 
     /// Prefix of the compositor's socket name, for a desktop that listens on a
     /// name of its own. `None` takes the first new `wayland-N` socket, which is how
-    /// sway names its own.
+    /// sway and gnome-session name theirs.
     #[must_use]
     pub fn socket_prefix(self) -> Option<&'static str> {
         match self {
-            Self::Sway | Self::X11 => None,
-            Self::Gnome => Some(GNOME_SOCKET_PREFIX),
+            Self::Sway | Self::X11 | Self::Gnome => None,
             Self::Kde => Some(KWIN_SOCKET_PREFIX),
         }
     }
@@ -349,8 +395,10 @@ pub struct UserSession {
     gid: u32,
     /// Ended with the session, and reaped, by its own `Drop`.
     _bus: Option<SessionBus>,
+    /// The GNOME session: it ends through GNOME's own logout.
+    gnome: Option<GnomeSession>,
     /// Held for its `Drop`: it closes the logind session.
-    _pam: PamLogin,
+    _pam: PamSessionHolder,
 }
 
 impl UserSession {
@@ -358,12 +406,9 @@ impl UserSession {
     /// Returns once the compositor has created its Wayland socket.
     #[allow(clippy::too_many_lines)] // one arm per desktop environment grew it past the limit
     pub fn start(request: &SessionRequest<'_>) -> Result<Self> {
-        let mut pam = PamLogin::start(request.user, request.password)?;
-        pam.authenticate()?;
-        ensure_account(request.user, &pam.authenticated_user()?)?;
-        pam.open_session(request.user)?;
-        ensure_account(request.user, &pam.authenticated_user()?)?;
-        let pam_env = pam.environment();
+        let session_type = (request.desktop == Desktop::Gnome).then_some("wayland");
+        let mut pam = PamSessionHolder::open(request.user, request.password, session_type)?;
+        let pam_env = pam.take_environment();
         let marker = session_marker();
 
         let account = Account::lookup(request.user)?;
@@ -371,6 +416,14 @@ impl UserSession {
         // reads that directory as root.
         let runtime_dir = PathBuf::from(format!("/run/user/{}", account.uid));
         check_runtime_dir(&runtime_dir, account.uid)?;
+        if request.desktop == Desktop::Gnome {
+            let session = pam_env
+                .iter()
+                .find(|(key, value)| key == "XDG_SESSION_ID" && !value.is_empty())
+                .map(|(_, value)| value.as_str())
+                .context("PAM gave no session id to the GNOME session")?;
+            wait_until_display(request.user, session)?;
+        }
         if matches!(request.desktop, Desktop::Kde | Desktop::X11) {
             ensure_pipewire(&account, &runtime_dir);
             ensure_audio_sink(&account, &runtime_dir);
@@ -391,6 +444,11 @@ impl UserSession {
                 marker: marker.clone(),
             };
             (Some(bus), Some(address))
+        } else if request.desktop == Desktop::Gnome {
+            (
+                None,
+                Some(format!("unix:path={}/bus", runtime_dir.display())),
+            )
         } else {
             (None, None)
         };
@@ -426,14 +484,26 @@ impl UserSession {
             .env("HOME", &account.home)
             .env("USER", request.user)
             .env("LOGNAME", request.user)
-            .env(SESSION_MARKER, &marker)
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .current_dir(&account.home)
             .stdin(Stdio::null());
         if let Some(address) = &bus_address {
             command.env("DBUS_SESSION_BUS_ADDRESS", address);
         }
+        // A marker in GNOME's environment would reach the user's systemd manager and
+        // every unit it starts. A GNOME session needs none: it ends through GNOME's logout.
+        if request.desktop != Desktop::Gnome {
+            command.env(SESSION_MARKER, &marker);
+        }
         let identity = account.identity()?;
+        let gnome = match (request.desktop, &bus_address) {
+            (Desktop::Gnome, Some(address)) => Some(GnomeSession {
+                identity: identity.clone(),
+                runtime_dir: runtime_dir.clone(),
+                bus_address: address.clone(),
+            }),
+            _ => None,
+        };
         // SAFETY: the closure runs in the forked child before exec and only calls
         // libc identity functions with values prepared before the fork.
         unsafe {
@@ -456,12 +526,15 @@ impl UserSession {
         let socket = match socket {
             Ok(socket) => socket,
             Err(e) => {
-                end_session(&mut compositor, &marker);
+                match &gnome {
+                    Some(session) => end_gnome_session(&mut compositor, || session.log_out()),
+                    None => end_session(&mut compositor, &marker),
+                }
                 return Err(e);
             }
         };
         debug!(user = request.user, socket = %socket.display(), "headless session ready");
-        if let Some(address) = &bus_address {
+        if let (true, Some(address)) = (request.session_bus, &bus_address) {
             publish_activation_env(
                 &account,
                 &socket,
@@ -479,6 +552,7 @@ impl UserSession {
             uid: account.uid,
             gid: account.gid,
             _bus: bus,
+            gnome,
             _pam: pam,
         })
     }
@@ -522,7 +596,10 @@ impl UserSession {
 
 impl Drop for UserSession {
     fn drop(&mut self) {
-        end_session(&mut self.compositor, &self.marker);
+        match &self.gnome {
+            Some(session) => end_gnome_session(&mut self.compositor, || session.log_out()),
+            None => end_session(&mut self.compositor, &self.marker),
+        }
     }
 }
 
@@ -539,6 +616,175 @@ impl Drop for SessionBus {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
     }
+}
+
+/// The GNOME session of an account. Its identity and bus are read when the session
+/// starts, so ending the session looks up no account: name lookups go through NSS,
+/// which can block.
+struct GnomeSession {
+    identity: Identity,
+    runtime_dir: PathBuf,
+    bus_address: String,
+}
+
+impl GnomeSession {
+    /// Runs `busctl --user` as the user, on the session's bus, bounded by a timeout.
+    /// `--auto-start=no` keeps busctl from starting a session manager.
+    fn busctl(&self, args: &[&str]) -> io::Result<Output> {
+        let identity = self.identity.clone();
+        let mut command = Command::new("/usr/bin/timeout");
+        command
+            .args([
+                "-k",
+                "1",
+                "15",
+                "/usr/bin/busctl",
+                "--user",
+                "--auto-start=no",
+            ])
+            .args(args)
+            .env_clear()
+            .env("PATH", SESSION_PATH)
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", &self.bus_address)
+            .stdin(Stdio::null());
+        // SAFETY: the closure runs in the forked child before exec and only calls
+        // libc identity functions with values prepared before the fork.
+        unsafe {
+            command.pre_exec(move || identity.become_user());
+        }
+        command.output()
+    }
+
+    /// Whether a session manager owns its bus name.
+    fn manager_present(&self) -> bool {
+        match self.busctl(&[
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            "s",
+            "org.gnome.SessionManager",
+        ]) {
+            Ok(output) if output.status.success() => {
+                String::from_utf8_lossy(&output.stdout).trim() == "b true"
+            }
+            Ok(output) => {
+                warn!(
+                    status = %output.status,
+                    stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                    "cannot ask the bus whether GNOME's session manager runs"
+                );
+                false
+            }
+            Err(err) => {
+                warn!(error = %err, "cannot ask the bus whether GNOME's session manager runs");
+                false
+            }
+        }
+    }
+
+    /// Asks GNOME to log the session out, as its own Log Out does; forced, so no
+    /// inhibitor waits for an answer. Returns whether GNOME took the request. Without a
+    /// session manager there is nothing to log out, which is not a failure.
+    fn log_out(&self) -> bool {
+        if !self.manager_present() {
+            return false;
+        }
+        match self.busctl(&[
+            "call",
+            "org.gnome.SessionManager",
+            "/org/gnome/SessionManager",
+            "org.gnome.SessionManager",
+            "Logout",
+            "u",
+            "2",
+        ]) {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => {
+                warn!(
+                    status = %output.status,
+                    stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                    "cannot ask GNOME to log the session out"
+                );
+                false
+            }
+            Err(err) => {
+                warn!(error = %err, "cannot ask GNOME to log the session out");
+                false
+            }
+        }
+    }
+}
+
+/// Ends a GNOME session. GNOME is asked to log out even when the compositor has
+/// already exited, because a session manager can outlive its compositor. The
+/// compositor is waited for only while the request is taken, and stopped if it
+/// outlives that. The processes it started before are killed afterwards.
+fn end_gnome_session(compositor: &mut Child, log_out: impl FnOnce() -> bool) {
+    let alive = matches!(compositor.try_wait(), Ok(None));
+    let started = if alive {
+        libc::pid_t::try_from(compositor.id())
+            .map(tree_victims)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let requested = log_out();
+    if alive && requested {
+        let deadline = Instant::now() + COMPOSITOR_STOP_TIMEOUT;
+        while Instant::now() < deadline && matches!(compositor.try_wait(), Ok(None)) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    stop_compositor(compositor);
+    for victim in &started {
+        victim.signal(libc::SIGKILL);
+    }
+}
+
+/// Waits until logind makes `session` the display of `user`. gnome-session and
+/// GNOME Shell look the session up as soon as they start, and a session still
+/// being set up is not found yet. Each query runs for no longer than what is left
+/// of the wait, so the wait ends at its deadline (a fifth of a second of slack at most).
+fn wait_until_display(user: &str, session: &str) -> Result<()> {
+    let deadline = Instant::now() + DISPLAY_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left < DISPLAY_MIN_PROBE {
+            bail!("logind did not make session {session} the display of {user}");
+        }
+        let probe = format!("{:.3}", left.min(DISPLAY_PROBE_WAIT).as_secs_f64());
+        let output = Command::new("/usr/bin/timeout")
+            .args([
+                "-k",
+                "0.2",
+                probe.as_str(),
+                "/usr/bin/loginctl",
+                "show-user",
+                user,
+                "--property=Display",
+                "--value",
+            ])
+            .output()
+            .context("cannot ask logind for the display of the user")?;
+        if !output.status.success() {
+            bail!(
+                "logind refused to name the display of {user}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        if names_session(&String::from_utf8_lossy(&output.stdout), session) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether the output of `loginctl show-user --property=Display --value` is `session`.
+fn names_session(loginctl_output: &str, session: &str) -> bool {
+    loginctl_output.trim() == session
 }
 
 /// Owned PAM transaction. Closes the session and ends the transaction on drop.
@@ -592,6 +838,16 @@ impl PamLogin {
         // SAFETY: as above.
         let code = unsafe { libpam::pam_acct_mgmt(self.handle, 0) };
         self.check(code, "pam_acct_mgmt")
+    }
+
+    /// Adds a `NAME=value` entry to the PAM environment. pam_systemd reads the
+    /// session type and class from it when the session opens.
+    fn put_env(&mut self, assignment: &str) -> Result<()> {
+        let assignment =
+            CString::new(assignment).context("PAM environment entry has a NUL byte")?;
+        // SAFETY: `handle` is live; libpam copies the string before returning.
+        let code = unsafe { libpam::pam_putenv(self.handle, assignment.as_ptr()) };
+        self.check(code, "pam_putenv")
     }
 
     fn open_session(&mut self, user: &str) -> Result<()> {
@@ -666,12 +922,289 @@ impl PamLogin {
     }
 }
 
+/// Argument that makes the binary a PAM session holder: see [`serve_pam_session`].
+const PAM_SESSION_ARG: &str = "--pam-session";
+
+/// Runs the PAM session holder when the arguments ask for one, and returns its exit
+/// code. The leader of a logind session is the process that opened it, and logind
+/// refuses to open a session for a leader it still knows, even after the session
+/// closed. The runner therefore opens no session itself: each login gets a helper
+/// process, which closes the session and exits when the runner closes its stdin.
+#[must_use]
+pub fn serve_pam_session(args: &[String]) -> Option<ExitCode> {
+    let [_, flag, user, session_type] = args else {
+        return None;
+    };
+    if flag.as_str() != PAM_SESSION_ARG {
+        return None;
+    }
+    let session_type = (session_type.as_str() != "-").then_some(session_type.as_str());
+    let Ok(mut report) = take_report_channel() else {
+        return Some(ExitCode::FAILURE);
+    };
+    Some(match hold_pam_session(user, session_type, &mut report) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let reason = format!("{err:#}").replace('\n', " ");
+            let _ = writeln!(report, "ERR {reason}");
+            ExitCode::FAILURE
+        }
+    })
+}
+
+/// The report channel: a duplicate of the stdout pipe the runner reads. Stdout
+/// itself goes to stderr, so output that PAM modules print cannot reach the report.
+fn take_report_channel() -> io::Result<fs::File> {
+    // SAFETY: duplicates and redirects this process's own standard descriptors.
+    unsafe {
+        let report = libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 0);
+        if report < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(fs::File::from_raw_fd(report))
+    }
+}
+
+/// Largest password the runner may send, in bytes.
+const PASSWORD_LIMIT: u64 = 4096;
+/// How long the runner waits for a helper's environment report. The runner serves
+/// one connection at a time, so this bounds every login.
+const HELPER_REPORT_WAIT: Duration = Duration::from_secs(60);
+/// How long a helper gets to close its session once its stdin has closed, and to
+/// exit after a failed login, before it is killed.
+const HELPER_CLOSE_WAIT: Duration = Duration::from_secs(15);
+
+/// Reads the password the runner sends: its bytes, then a NUL. A password cannot
+/// hold a NUL, so the terminator is never ambiguous, and nothing is trimmed.
+fn read_password(input: &mut impl BufRead) -> Result<String> {
+    let mut bytes = Vec::new();
+    input
+        .take(PASSWORD_LIMIT + 1)
+        .read_until(0, &mut bytes)
+        .context("cannot read the password")?;
+    if bytes.last() != Some(&0) {
+        bail!("the password was not sent in full");
+    }
+    bytes.pop();
+    String::from_utf8(bytes).context("the password is not UTF-8")
+}
+
+/// Whether a PAM environment entry fits the report: a name without `=`, blanks or
+/// line breaks, and a value without a line break.
+fn report_entry_is_valid(key: &str, value: &str) -> bool {
+    !key.is_empty()
+        && !key.contains(|c: char| c == '=' || c.is_whitespace())
+        && !value.contains('\n')
+}
+
+/// Authenticates, opens the session, reports its environment and holds the
+/// session until stdin closes.
+fn hold_pam_session(user: &str, session_type: Option<&str>, report: &mut fs::File) -> Result<()> {
+    let password = read_password(&mut io::stdin().lock())?;
+    let mut pam = PamLogin::start(user, &password)?;
+    pam.authenticate()?;
+    ensure_account(user, &pam.authenticated_user()?)?;
+    if let Some(kind) = session_type {
+        pam.put_env(&format!("XDG_SESSION_TYPE={kind}"))?;
+    }
+    pam.open_session(user)?;
+    ensure_account(user, &pam.authenticated_user()?)?;
+    for (key, value) in pam.environment() {
+        if !report_entry_is_valid(&key, &value) {
+            bail!("PAM set an environment entry the report cannot carry: {key:?}");
+        }
+        writeln!(report, "{key}={value}")?;
+    }
+    writeln!(report)?;
+    report.flush()?;
+    io::copy(&mut io::stdin().lock(), &mut io::sink()).context("waiting for the runner")?;
+    Ok(())
+}
+
+/// A PAM session held by its own helper process (see [`serve_pam_session`]).
+/// Dropping it closes the session.
+struct PamSessionHolder {
+    helper: Child,
+    stdin: Option<ChildStdin>,
+    environment: Vec<(String, String)>,
+}
+
+impl PamSessionHolder {
+    /// Starts the helper, gives it the password and reads the environment of the
+    /// session it opened.
+    fn open(user: &str, password: &str, session_type: Option<&str>) -> Result<Self> {
+        if password.contains('\0') {
+            bail!("the password holds a NUL byte");
+        }
+        if password.len() as u64 > PASSWORD_LIMIT {
+            bail!("the password is longer than {PASSWORD_LIMIT} bytes");
+        }
+        let program = std::env::current_exe().context("cannot find the runner binary")?;
+        let mut helper = Command::new(program)
+            .arg(PAM_SESSION_ARG)
+            .arg(user)
+            .arg(session_type.unwrap_or("-"))
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .context("cannot start the PAM session helper")?;
+        let (Some(stdin), Some(stdout)) = (helper.stdin.take(), helper.stdout.take()) else {
+            reap_helper(&mut helper, Duration::ZERO);
+            bail!("the PAM session helper has no stdin or stdout");
+        };
+        match exchange_with_helper(stdin, stdout, password.to_owned(), HELPER_REPORT_WAIT) {
+            Ok((stdin, environment)) => Ok(Self {
+                helper,
+                stdin: Some(stdin),
+                environment,
+            }),
+            Err(err) => {
+                reap_helper(&mut helper, HELPER_CLOSE_WAIT);
+                Err(err)
+            }
+        }
+    }
+
+    /// The environment PAM set for the session. Taking it leaves the holder empty.
+    fn take_environment(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.environment)
+    }
+}
+
+/// Sends the password to the helper, then waits for its report. The exchange runs on
+/// a thread that owns the helper's stdin, so the wait is bounded as a whole, the
+/// write included. After a timeout the thread keeps reading: once the report or an
+/// error arrives it drops stdin, which lets the helper close its session.
+fn exchange_with_helper(
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    password: String,
+    report_wait: Duration,
+) -> Result<(ChildStdin, Vec<(String, String)>)> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdin = stdin;
+        let exchanged = send_password(&mut stdin, &password)
+            .and_then(|()| read_environment_report(BufReader::new(stdout)));
+        let _ = sender.send(exchanged.map(|environment| (stdin, environment)));
+    });
+    match receiver.recv_timeout(report_wait) {
+        Ok(exchanged) => exchanged,
+        Err(RecvTimeoutError::Timeout) => bail!("the PAM session helper did not report in time"),
+        Err(RecvTimeoutError::Disconnected) => {
+            bail!("the PAM session helper stopped without reporting")
+        }
+    }
+}
+
+/// Writes the password and its NUL terminator, which the helper reads up to.
+fn send_password(stdin: &mut ChildStdin, password: &str) -> Result<()> {
+    stdin
+        .write_all(password.as_bytes())
+        .and_then(|()| stdin.write_all(&[0]))
+        .and_then(|()| stdin.flush())
+        .context("cannot send the password to the PAM session helper")
+}
+
+/// Reads the helper's report: `KEY=value` lines ended by an empty line, or an
+/// `ERR` line with the reason it could not open the session.
+fn read_environment_report(mut reader: impl BufRead) -> Result<Vec<(String, String)>> {
+    let mut environment = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader
+            .read_line(&mut line)
+            .context("cannot read the PAM session report")?
+            == 0
+        {
+            bail!("the PAM session helper ended without a report");
+        }
+        let line = line
+            .strip_suffix('\n')
+            .context("the PAM session report ended mid-line")?;
+        if let Some(reason) = line.strip_prefix("ERR ") {
+            bail!("{reason}");
+        }
+        if line.is_empty() {
+            return Ok(environment);
+        }
+        let (key, value) = line
+            .split_once('=')
+            .context("malformed PAM environment entry")?;
+        environment.push((key.to_string(), value.to_string()));
+    }
+}
+
+impl Drop for PamSessionHolder {
+    fn drop(&mut self) {
+        // Closing stdin is what ends the session: the helper closes it and exits.
+        drop(self.stdin.take());
+        reap_helper(&mut self.helper, HELPER_CLOSE_WAIT);
+    }
+}
+
+/// Waits up to `patience` for the helper to exit, then kills it and reaps it, with the
+/// processes below it: the PAM modules it ran included. Those that moved to a session
+/// of their own (pam_exec calls setsid) are found through its tree; the rest through
+/// its process group (see `open`).
+fn reap_helper(helper: &mut Child, patience: Duration) {
+    let deadline = Instant::now() + patience;
+    loop {
+        match helper.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => break,
+            // Without its status the helper may already be reaped, and its pid reused:
+            // nothing is signalled then.
+            Err(err) => {
+                warn!(error = %err, "cannot check the PAM session helper");
+                return;
+            }
+        }
+    }
+    // Taken while the helper lives: once it is dead, its children are reparented.
+    if let Ok(pid) = libc::pid_t::try_from(helper.id()) {
+        for victim in tree_victims(pid) {
+            victim.signal(libc::SIGKILL);
+        }
+    }
+    kill_helper_group(helper.id());
+    if let Err(err) = helper.kill() {
+        warn!(error = %err, "cannot kill the PAM session helper");
+    }
+    if let Err(err) = helper.wait() {
+        warn!(error = %err, "cannot reap the PAM session helper");
+    }
+}
+
+/// SIGKILL to the process group of a helper that is not reaped yet, so its group id
+/// still names that group and cannot have been reused by another process.
+fn kill_helper_group(pid: u32) {
+    let Ok(group) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    // SAFETY: the group is the helper's own, and the helper has not been reaped, so
+    // the group id still names it.
+    unsafe {
+        libc::killpg(group, libc::SIGKILL);
+    }
+}
+
 impl Drop for PamLogin {
     fn drop(&mut self) {
         if self.session_open {
             // SAFETY: the session was opened on this live handle.
-            unsafe {
-                libpam::pam_close_session(self.handle, 0);
+            let code = unsafe { libpam::pam_close_session(self.handle, 0) };
+            if let Err(err) = self.check(code, "pam_close_session") {
+                // The report was already read: stderr, which reaches the runner's
+                // journal, is the only way out left.
+                eprintln!("{err:#}");
             }
         }
         // SAFETY: `handle` is live until pam_end below.
@@ -756,6 +1289,7 @@ impl Account {
 
 /// Group and id switch performed in the child before exec. The groups are read in
 /// the parent: `getgrouplist` consults NSS, which is not safe after a fork.
+#[derive(Clone)]
 struct Identity {
     uid: u32,
     gid: u32,
@@ -1023,18 +1557,24 @@ fn end_session(compositor: &mut Child, marker: &str) {
 }
 
 /// Ends every process of the session: SIGTERM, then SIGKILL for whatever is
-/// still alive after the timeout.
+/// still alive after the timeout. Each round takes a new list, so a process that
+/// a victim starts meanwhile is ended by the next one, up to `SWEEP_ROUNDS`.
 fn end_marked(marker: &str) {
-    let victims = session_victims(marker);
-    for victim in &victims {
-        victim.signal(libc::SIGTERM);
-    }
-    let deadline = Instant::now() + COMPOSITOR_STOP_TIMEOUT;
-    while victims.iter().any(|victim| !victim.exited()) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
-    }
-    for victim in victims.iter().filter(|victim| !victim.exited()) {
-        victim.signal(libc::SIGKILL);
+    for _ in 0..SWEEP_ROUNDS {
+        let victims = session_victims(marker);
+        if victims.is_empty() {
+            return;
+        }
+        for victim in &victims {
+            victim.signal(libc::SIGTERM);
+        }
+        let deadline = Instant::now() + COMPOSITOR_STOP_TIMEOUT;
+        while victims.iter().any(|victim| !victim.exited()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        for victim in victims.iter().filter(|victim| !victim.exited()) {
+            victim.signal(libc::SIGKILL);
+        }
     }
 }
 
@@ -1044,9 +1584,19 @@ fn end_marked(marker: &str) {
 /// adopted by init and stay alive, still carrying their session marker. The
 /// next runner reaps them here, before it accepts connections — no live
 /// session can exist yet at that point, so every marked process is an
-/// orphan. Returns the markers of the sessions it ended.
+/// orphan. Returns the markers of the sessions it ended. GNOME sessions carry no
+/// marker: one that a runner left open stays open.
 #[must_use]
 pub fn end_orphaned_sessions() -> Vec<String> {
+    let markers = orphaned_markers();
+    for marker in &markers {
+        end_marked(marker);
+    }
+    markers
+}
+
+/// The markers that live processes carry: the sessions a previous runner left.
+fn orphaned_markers() -> Vec<String> {
     let mut markers: Vec<String> = Vec::new();
     for entry in process_table() {
         if entry.state == 'Z' {
@@ -1057,9 +1607,6 @@ pub fn end_orphaned_sessions() -> Vec<String> {
         {
             markers.push(marker);
         }
-    }
-    for marker in &markers {
-        end_marked(marker);
     }
     markers
 }
@@ -1140,27 +1687,61 @@ fn session_victims(marker: &str) -> Vec<Victim> {
 fn session_processes(marker: &str) -> Vec<ProcessEntry> {
     let table = process_table();
     let wanted = format!("{SESSION_MARKER}={marker}");
-    let mut found: Vec<ProcessEntry> = table
+    let tagged: Vec<ProcessEntry> = table
         .iter()
         .copied()
         .filter(|entry| entry.state != 'Z' && has_variable(entry.pid, &wanted))
         .collect();
+    with_descendants(&table, tagged)
+}
+
+/// `roots` and every live process of `table` below them. A pid can be recycled while
+/// the table is read, so the children of a parent are taken only if the parent is
+/// still the process it was when it was read.
+fn with_descendants(table: &[ProcessEntry], roots: Vec<ProcessEntry>) -> Vec<ProcessEntry> {
+    let mut found = roots;
     let mut next = 0;
     while next < found.len() {
-        let parent = found[next].pid;
+        let parent = found[next];
         let children: Vec<ProcessEntry> = table
             .iter()
             .copied()
             .filter(|entry| {
-                entry.ppid == parent
+                entry.ppid == parent.pid
                     && entry.state != 'Z'
+                    && entry.start >= parent.start
                     && !found.iter().any(|known| known.pid == entry.pid)
             })
+            .filter(|child| is_child_of(child, parent))
             .collect();
-        found.extend(children);
+        if read_entry(parent.pid).is_some_and(|now| now.start == parent.start) {
+            found.extend(children);
+        }
         next += 1;
     }
     found
+}
+
+/// Whether `child` is still the process the table read, and still `parent`'s child: a
+/// child starts after its parent, and a reparented one no longer names it.
+fn is_child_of(child: &ProcessEntry, parent: ProcessEntry) -> bool {
+    read_entry(child.pid).is_some_and(|now| now.start == child.start && now.ppid == parent.pid)
+}
+
+/// The process `root` and every process below it, opened as victims while `root`
+/// lives. A PAM module may run its command in a session of its own (pam_exec calls
+/// setsid): that leaves the helper's process group, not the helper's tree.
+fn tree_victims(root: libc::pid_t) -> Vec<Victim> {
+    let table = process_table();
+    let roots: Vec<ProcessEntry> = table
+        .iter()
+        .copied()
+        .filter(|entry| entry.pid == root && entry.state != 'Z')
+        .collect();
+    with_descendants(&table, roots)
+        .iter()
+        .filter_map(Victim::open)
+        .collect()
 }
 
 /// Whether the process's initial environment has exactly `entry` (`KEY=value`).
@@ -1438,14 +2019,18 @@ fn wait_for_new_socket(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{BufRead as _, BufReader};
     use std::os::unix::net::UnixListener;
-    use std::process::Command;
+    use std::os::unix::process::CommandExt as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{
         Account, COMPOSITOR_STOP_TIMEOUT, ProcessEntry, SESSION_MARKER, Victim, check_runtime_dir,
-        end_marked, end_orphaned_sessions, ensure_account, first_new_socket, is_socket_name,
+        end_gnome_session, end_marked, ensure_account, first_new_socket, is_socket_name,
         merged_data_dirs, process_table, read_entry, stop_compositor, unique_socket_name,
         wayland_sockets,
     };
@@ -1544,6 +2129,36 @@ mod tests {
     }
 
     #[test]
+    fn gnome_end_still_asks_for_the_logout_when_the_compositor_has_exited() {
+        let mut compositor = Command::new("true").spawn().expect("true");
+        compositor.wait().expect("status");
+        let mut asked = false;
+        end_gnome_session(&mut compositor, || {
+            asked = true;
+            true
+        });
+        assert!(asked);
+    }
+
+    #[test]
+    fn gnome_end_waits_for_a_compositor_that_leaves_once_the_logout_is_taken() {
+        let mut compositor = Command::new("sleep").arg("0.3").spawn().expect("sleep");
+        end_gnome_session(&mut compositor, || true);
+        let status = compositor.try_wait().expect("status").expect("exited");
+        assert_eq!(status.code(), Some(0));
+    }
+
+    #[test]
+    fn gnome_end_stops_the_compositor_at_once_when_the_logout_is_not_taken() {
+        let mut compositor = Command::new("sleep").arg("30").spawn().expect("sleep");
+        let started = Instant::now();
+        end_gnome_session(&mut compositor, || false);
+        assert!(started.elapsed() < COMPOSITOR_STOP_TIMEOUT);
+        let status = compositor.try_wait().expect("status").expect("exited");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
+
+    #[test]
     fn end_marked_takes_tagged_processes_and_their_untagged_children() {
         let marker = format!("test-{}", std::process::id());
         let mut parent = Command::new("sh")
@@ -1566,7 +2181,7 @@ mod tests {
     }
 
     #[test]
-    fn end_orphaned_sessions_sweeps_every_marker_left_behind() {
+    fn the_orphaned_markers_are_found_and_only_the_given_one_is_swept() {
         let marker = format!("orphan-test-{}", std::process::id());
         let mut parent = Command::new("sleep")
             .arg("30")
@@ -1575,9 +2190,9 @@ mod tests {
             .expect("tagged orphan");
         let mut bystander = Command::new("sleep").arg("30").spawn().expect("bystander");
 
-        let swept = end_orphaned_sessions();
+        assert!(super::orphaned_markers().contains(&marker));
+        super::end_marked(&marker);
 
-        assert!(swept.contains(&marker));
         assert!(parent.try_wait().expect("status").is_some());
         assert!(bystander.try_wait().expect("status").is_none());
         bystander.kill().expect("cleanup");
@@ -1662,6 +2277,276 @@ mod tests {
     fn the_x_server_keeps_its_keymap_between_clients() {
         let args = super::Desktop::X11.compositor_args(None, Some(":99"));
         assert!(args.contains(&"-noreset"));
+    }
+
+    #[test]
+    fn gnome_runs_its_session_through_gnome_session_on_the_user_bus() {
+        let gnome = super::Desktop::Gnome;
+        let name = super::gnome_session_name(Path::new(super::GNOME_SESSIONS_DIR));
+        assert_eq!(gnome.default_compositor(), "/usr/bin/gnome-session");
+        assert_eq!(
+            gnome.compositor_args(None, None),
+            [format!("--session={name}")]
+        );
+        assert!(!gnome.needs_session_bus());
+        assert_eq!(gnome.socket_prefix(), None);
+        let desktop = if name == "gnome" {
+            "GNOME"
+        } else {
+            "ubuntu:GNOME"
+        };
+        let env = gnome.compositor_env();
+        assert!(env.contains(&("XDG_CURRENT_DESKTOP", desktop)));
+        assert!(env.contains(&("DESKTOP_SESSION", name)));
+        assert!(env.contains(&("XDG_SESSION_TYPE", "wayland")));
+    }
+
+    #[test]
+    fn the_display_answer_must_name_the_new_session() {
+        assert!(super::names_session("53\n", "53"));
+        assert!(!super::names_session("53\n", "127"));
+        assert!(!super::names_session("", "127"));
+    }
+
+    #[test]
+    fn the_pam_helper_report_ends_at_an_empty_line() {
+        let report = "XDG_SESSION_ID=7\nPATH=/a=b\n\n";
+        assert_eq!(
+            super::read_environment_report(report.as_bytes()).expect("report"),
+            vec![
+                ("XDG_SESSION_ID".to_string(), "7".to_string()),
+                ("PATH".to_string(), "/a=b".to_string()),
+            ]
+        );
+        let refused = super::read_environment_report("ERR no account\n".as_bytes());
+        assert!(refused.is_err_and(|err| format!("{err:#}").contains("no account")));
+        assert!(super::read_environment_report("XDG_SESSION_ID=7\n".as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_pam_helper_report_keeps_each_value_as_sent() {
+        let report = "A=x=y\nB=1\r\n\n";
+        assert_eq!(
+            super::read_environment_report(report.as_bytes()).expect("report"),
+            vec![
+                ("A".to_string(), "x=y".to_string()),
+                ("B".to_string(), "1\r".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_malformed_pam_helper_report_is_refused() {
+        assert!(super::read_environment_report("NOEQUALS\n\n".as_bytes()).is_err());
+        assert!(super::read_environment_report("A=1".as_bytes()).is_err());
+        assert!(super::read_environment_report("".as_bytes()).is_err());
+    }
+
+    #[test]
+    fn only_entries_the_report_can_carry_are_sent() {
+        assert!(super::report_entry_is_valid("XDG_SESSION_ID", "7"));
+        assert!(super::report_entry_is_valid("PATH", "/a=b"));
+        assert!(!super::report_entry_is_valid("", "7"));
+        assert!(!super::report_entry_is_valid("A=B", "7"));
+        assert!(!super::report_entry_is_valid("ERR boom", "7"));
+        assert!(!super::report_entry_is_valid("A", "line\nbreak"));
+    }
+
+    #[test]
+    fn the_password_arrives_unchanged_up_to_its_nul() {
+        let mut input: &[u8] = b"  pa\nss \r\0";
+        assert_eq!(
+            super::read_password(&mut input).expect("password"),
+            "  pa\nss \r"
+        );
+    }
+
+    #[test]
+    fn a_password_without_its_nul_is_refused() {
+        assert!(super::read_password(&mut &b"secret"[..]).is_err());
+        assert!(super::read_password(&mut &b""[..]).is_err());
+    }
+
+    #[test]
+    fn a_password_is_limited_in_length_and_must_be_utf8() {
+        let limit = usize::try_from(super::PASSWORD_LIMIT).expect("limit");
+        let mut longest = vec![b'a'; limit];
+        longest.push(0);
+        assert_eq!(
+            super::read_password(&mut longest.as_slice())
+                .expect("password")
+                .len(),
+            limit
+        );
+        let mut too_long = vec![b'a'; limit + 1];
+        too_long.push(0);
+        assert!(super::read_password(&mut too_long.as_slice()).is_err());
+        assert!(super::read_password(&mut &b"\xff\0"[..]).is_err());
+    }
+
+    #[test]
+    fn a_helper_that_outlives_its_patience_is_killed_and_reaped() {
+        let mut helper = Command::new("sleep").arg("60").spawn().expect("sleep");
+        let started = Instant::now();
+        super::reap_helper(&mut helper, Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(helper.try_wait().expect("status").is_some());
+    }
+
+    #[test]
+    fn a_helper_that_finishes_in_time_keeps_its_status() {
+        let mut helper = Command::new("sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .expect("sh");
+        super::reap_helper(&mut helper, Duration::from_secs(10));
+        let status = helper.try_wait().expect("status").expect("exited");
+        assert_eq!(status.code(), Some(3));
+    }
+
+    #[test]
+    fn a_helper_that_outlives_its_patience_takes_its_group_with_it() {
+        let mut helper = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("sh");
+        let mut pid_line = String::new();
+        BufReader::new(helper.stdout.take().expect("stdout"))
+            .read_line(&mut pid_line)
+            .expect("the pid of the child");
+        let child: libc::pid_t = pid_line.trim().parse().expect("a pid");
+        super::reap_helper(&mut helper, Duration::from_millis(100));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !process_is_gone(child) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(process_is_gone(child));
+    }
+
+    #[test]
+    fn the_password_exchange_returns_the_report_and_the_helper_stdin() {
+        let mut helper = Command::new("sh")
+            .args([
+                "-c",
+                "head -c 3 >/dev/null; printf 'A=1\\n\\n'; cat >/dev/null",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        let stdin = helper.stdin.take().expect("stdin");
+        let stdout = helper.stdout.take().expect("stdout");
+        let (stdin, environment) =
+            super::exchange_with_helper(stdin, stdout, "pw".to_string(), Duration::from_secs(10))
+                .expect("exchange");
+        assert_eq!(environment, vec![("A".to_string(), "1".to_string())]);
+        drop(stdin);
+        super::reap_helper(&mut helper, Duration::from_secs(5));
+        let status = helper.try_wait().expect("status").expect("exited");
+        assert_eq!(status.code(), Some(0));
+    }
+
+    #[test]
+    fn a_helper_that_never_reports_is_given_up_on_in_time() {
+        let mut helper = Command::new("sh")
+            .args(["-c", "head -c 3 >/dev/null; sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("sh");
+        let stdin = helper.stdin.take().expect("stdin");
+        let stdout = helper.stdout.take().expect("stdout");
+        let started = Instant::now();
+        let exchanged = super::exchange_with_helper(
+            stdin,
+            stdout,
+            "pw".to_string(),
+            Duration::from_millis(200),
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(exchanged.is_err_and(|err| format!("{err:#}").contains("did not report in time")));
+        super::reap_helper(&mut helper, Duration::ZERO);
+    }
+
+    #[test]
+    fn gnome_session_name_is_ubuntus_when_present_and_debians_otherwise() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(super::gnome_session_name(dir.path()), "ubuntu");
+        fs::write(dir.path().join("gnome.session"), "").expect("gnome.session");
+        assert_eq!(super::gnome_session_name(dir.path()), "gnome");
+        fs::write(dir.path().join("ubuntu.session"), "").expect("ubuntu.session");
+        assert_eq!(super::gnome_session_name(dir.path()), "ubuntu");
+    }
+
+    #[test]
+    fn a_helper_that_outlives_its_patience_takes_the_children_that_left_its_group() {
+        let mut helper = Command::new("sh")
+            .args(["-c", "setsid sleep 60 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("sh");
+        let mut pid_line = String::new();
+        BufReader::new(helper.stdout.take().expect("stdout"))
+            .read_line(&mut pid_line)
+            .expect("the pid of the child");
+        let child: libc::pid_t = pid_line.trim().parse().expect("a pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while group_of(child) != child && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(group_of(child), child, "the child leads a group of its own");
+        super::reap_helper(&mut helper, Duration::from_millis(100));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !process_is_gone(child) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(process_is_gone(child));
+    }
+
+    #[test]
+    fn a_report_that_comes_late_still_closes_the_helper_input() {
+        let mut helper = Command::new("sh")
+            .args([
+                "-c",
+                "head -c 3 >/dev/null; sleep 0.5; printf 'A=1\\n\\n'; cat >/dev/null",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh");
+        let stdin = helper.stdin.take().expect("stdin");
+        let stdout = helper.stdout.take().expect("stdout");
+        let exchanged = super::exchange_with_helper(
+            stdin,
+            stdout,
+            "pw".to_string(),
+            Duration::from_millis(100),
+        );
+        assert!(exchanged.is_err_and(|err| format!("{err:#}").contains("did not report in time")));
+        super::reap_helper(&mut helper, Duration::from_secs(10));
+        let status = helper.try_wait().expect("status").expect("exited");
+        assert_eq!(status.code(), Some(0));
+    }
+
+    /// The process group of `pid`.
+    fn group_of(pid: libc::pid_t) -> libc::pid_t {
+        // SAFETY: getpgid only reads the process table.
+        unsafe { libc::getpgid(pid) }
+    }
+
+    /// Whether no process has `pid` any more, or only its zombie is left.
+    fn process_is_gone(pid: libc::pid_t) -> bool {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|fields| fields.trim_start().starts_with('Z')),
+        }
     }
 
     #[test]

@@ -19,6 +19,13 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(code) = server::wayland::login::serve_pam_session(&args) {
+            return code;
+        }
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
