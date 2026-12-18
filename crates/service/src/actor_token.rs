@@ -285,6 +285,7 @@ fn actor_config_path(debug: bool, home: Option<std::ffi::OsString>) -> Option<st
         .map(|home| std::path::PathBuf::from(home).join(".config/udsactor/udsactor.cfg"))
 }
 
+/// Token source backed by the actor's registry configuration.
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct RegistryActorTokenSource {
@@ -300,6 +301,7 @@ impl ActorTokenSource for RegistryActorTokenSource {
     }
 }
 
+/// Discovers the actor's broker link from its registry configuration.
 #[cfg(windows)]
 pub fn discover_registry_actor() -> Result<Option<ActorLink>> {
     read_actor_registry_value()?
