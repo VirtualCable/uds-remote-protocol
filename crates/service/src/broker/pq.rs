@@ -12,10 +12,11 @@
 //! `https://broker/uds/rest/actor/v3/ticket/connection`), which mirrors
 //! the tunnel ticket contract (plan §18.39):
 //!
-//! - Request: `{ticket, command, ip, kem_kyber_key?}` where the ticket
-//!   authenticates the connection and `kem_kyber_key` is our ephemeral ML-KEM-1024 public
-//!   key (base64). `command` is `start` (validate + consume the ticket) or
-//!   `stop` (session-ended notification, best effort).
+//! - Request: `{token?, ticket, command, ip, kem_kyber_key?}` where `token`
+//!   is the actor's current own token when available. Standard tickets require
+//!   it; Unmanaged tickets go alone. `kem_kyber_key` is our ephemeral
+//!   ML-KEM-1024 public key (base64). `command` is `start` (validate + consume
+//!   the ticket) or `stop` (session-ended notification, best effort).
 //! - `start` response: the actor REST envelope (`{"result": ..., "error"?
 //!   ...}`) wrapping a KEM-encrypted dict `{algorithm, ciphertext, data}`.
 //!   `ciphertext` is the base64 ML-KEM-1024 encapsulation against our public
@@ -38,10 +39,13 @@ use libcrux_ml_kem::mlkem1024::{
     MlKem1024Ciphertext, MlKem1024PrivateKey, decapsulate, generate_key_pair,
 };
 use sha2::Sha256;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::warn;
 
 use super::payload::TicketPayload;
 use super::{ConnectionProvider, SessionGrant, SessionStats};
+use crate::actor_token::{ActorTokenSource, checked_token};
 
 // ML-KEM-1024 sizes (FIPS 203; libcrux-ml-kem 0.0.11).
 const KEM_PUBLIC_KEY_SIZE: usize = 1568;
@@ -57,12 +61,38 @@ const TICKET_SUITE: &str = "MLKEM1024-AES-256-GCM";
 /// wire contract with the broker (`CryptoManager.encrypted_dict`).
 const PAYLOAD_HKDF_INFO: &[u8] = b"openuds-ticket-crypt";
 
+const ACTOR_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_PENDING_ACTOR_READS: usize = 4;
+
+struct PendingRead(Arc<AtomicUsize>);
+
+impl PendingRead {
+    fn enter(pending: &Arc<AtomicUsize>) -> Result<Self> {
+        pending
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                (count < MAX_PENDING_ACTOR_READS).then_some(count + 1)
+            })
+            .map_err(|_| anyhow::anyhow!("earlier UDS actor token reads are still stuck"))?;
+        Ok(Self(Arc::clone(pending)))
+    }
+}
+
+impl Drop for PendingRead {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Broker-backed provider (config `connection_method = "pq"`).
 pub struct PqProvider {
     client: reqwest::Client,
     /// Full URL of the ticket endpoint (e.g.
     /// `https://broker/uds/rest/actor/v3/ticket/connection`).
     ticket_url: String,
+    secure: bool,
+    actor_tokens: Arc<dyn ActorTokenSource>,
+    actor_token_timeout: std::time::Duration,
+    pending_reads: Arc<AtomicUsize>,
 }
 
 /// KEM-encrypted response envelope payload (`CryptoManager.encrypted_dict`).
@@ -100,15 +130,24 @@ impl PqProvider {
     /// and the response carries the session PSK. Plain `http` is
     /// accepted only in debug builds (local development); a release build
     /// rejects it, and any other scheme is always rejected.
-    pub fn new(ticket_url: &str, verify_ssl: bool) -> Result<Self> {
+    pub fn new(
+        ticket_url: &str,
+        verify_ssl: bool,
+        actor_tokens: Arc<dyn ActorTokenSource>,
+    ) -> Result<Self> {
         let url = reqwest::Url::parse(ticket_url).context("broker.url is not a valid URL")?;
+        anyhow::ensure!(
+            url.username().is_empty() && url.password().is_none(),
+            "broker.url must not carry credentials"
+        );
+        anyhow::ensure!(
+            url.query().is_none() && url.fragment().is_none(),
+            "broker.url must not carry a query or a fragment"
+        );
         match url.scheme() {
             "https" => {}
             "http" if cfg!(debug_assertions) => {
-                warn!(
-                    url = ticket_url,
-                    "broker over plain http (debug build only)"
-                );
+                warn!("broker over plain http (debug build only)");
             }
             scheme => {
                 bail!(
@@ -141,7 +180,34 @@ impl PqProvider {
         Ok(Self {
             client,
             ticket_url: ticket_url.trim_end_matches('/').to_string(),
+            secure: url.scheme() == "https",
+            actor_tokens,
+            actor_token_timeout: ACTOR_TOKEN_TIMEOUT,
+            pending_reads: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Reads the current token on its own thread. A missing token is returned
+    /// as `None`; the broker, not this provider, decides whether it is required.
+    async fn actor_token(&self) -> Result<Option<String>> {
+        let pending = PendingRead::enter(&self.pending_reads)?;
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let tokens = Arc::clone(&self.actor_tokens);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let read = {
+                    let _pending = pending;
+                    tokens.own_token()
+                };
+                let _ = sent.send(read);
+            })
+            .context("starting the thread that reads the UDS actor token")?;
+        let read = tokio::time::timeout(self.actor_token_timeout, received)
+            .await
+            .context("reading the UDS actor token timed out")?
+            .context("reading the UDS actor token did not finish")?;
+        let token = read?.map(|token| checked_token(&token)).transpose()?;
+        ensure_token_transport(self.secure, token)
     }
 
     /// POSTs a request and unwraps the actor REST envelope.
@@ -152,22 +218,24 @@ impl PqProvider {
             .json(body)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("broker request failed")?;
         let status = response.status();
         let text = response
             .text()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("reading the broker response")?;
         if !status.is_success() {
             bail!("broker answered HTTP {status}");
         }
         let envelope: serde_json::Value =
             serde_json::from_str(&text).context("broker response is not JSON")?;
-        if let Some(error) = envelope.get("error").and_then(|e| e.as_str())
-            && !error.is_empty()
-        {
-            bail!("broker denied the request: {error}");
-        }
+        let denied = envelope
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|error| !error.is_empty());
+        anyhow::ensure!(!denied, "broker denied the request");
         Ok(envelope
             .get("result")
             .cloned()
@@ -225,20 +293,24 @@ impl ConnectionProvider for PqProvider {
                 && ticket.bytes().all(|b| b.is_ascii_alphanumeric()),
             "not a broker ticket (standalone ticket in pq mode?)"
         );
+        let actor_token = self.actor_token().await?;
         // A fresh ML-KEM-1024 keypair per request: the public key is only
         // useful for this one exchange, and no long-lived private key ever
         // sits in the provider's state.
         let (kem_private_key, kem_public_key) = kem_keypair();
         let result = self
-            .post(&serde_json::json!({
-                "ticket": ticket,
-                "command": "start",
-                "ip": client_ip,
-                "kem_kyber_key": general_purpose::STANDARD.encode(kem_public_key),
-            }))
+            .post(&with_actor_token(
+                serde_json::json!({
+                    "ticket": ticket,
+                    "command": "start",
+                    "ip": client_ip,
+                    "kem_kyber_key": general_purpose::STANDARD.encode(kem_public_key),
+                }),
+                actor_token,
+            ))
             .await?;
         let encrypted: EncryptedTicketResponse = serde_json::from_value(result)
-            .context("broker response is not a KEM-encrypted payload")?;
+            .map_err(|_| anyhow::anyhow!("broker response is not a KEM-encrypted payload"))?;
         let response = Self::decrypt_response(&kem_private_key, &ticket, &encrypted)?;
 
         let key: [u8; 32] = protocol::hex::decode(&response.shared_secret)
@@ -262,14 +334,24 @@ impl ConnectionProvider for PqProvider {
         let Some(notify) = &grant.notify else {
             return;
         };
+        let actor_token = match self.actor_token().await {
+            Ok(token) => token,
+            Err(err) => {
+                warn!(error = %format!("{err:#}"), "broker stop notification skipped");
+                return;
+            }
+        };
         let result = self
-            .post(&serde_json::json!({
-                "ticket": notify,
-                "command": "stop",
-                "ip": "",
-                "sent": stats.bytes_sent,
-                "recv": stats.bytes_received,
-            }))
+            .post(&with_actor_token(
+                serde_json::json!({
+                    "ticket": notify,
+                    "command": "stop",
+                    "ip": "",
+                    "sent": stats.bytes_sent,
+                    "recv": stats.bytes_received,
+                }),
+                actor_token,
+            ))
             .await;
         if let Err(err) = result {
             // Best-effort: a lost stop notification must never break the
@@ -281,6 +363,21 @@ impl ConnectionProvider for PqProvider {
     fn mode(&self) -> &'static str {
         "pq"
     }
+}
+
+fn ensure_token_transport(secure: bool, token: Option<String>) -> Result<Option<String>> {
+    anyhow::ensure!(
+        token.is_none() || secure,
+        "the UDS actor token is only sent over https; the broker is plain http"
+    );
+    Ok(token)
+}
+
+fn with_actor_token(mut body: serde_json::Value, token: Option<String>) -> serde_json::Value {
+    if let Some(token) = token {
+        body["token"] = token.into();
+    }
+    body
 }
 
 /// Generates an ML-KEM-1024 keypair.
@@ -361,15 +458,18 @@ mod tests {
         // The bearer ticket travels in every request body and the response
         // carries the session PSK: plain http is only tolerated in debug
         // builds (local development).
-        let result = PqProvider::new("http://broker.example.com/ticket", true);
+        let no_actor = Arc::new(crate::actor_token::NoActorTokens);
+        let result = PqProvider::new("http://broker.example.com/ticket", true, no_actor.clone());
         if cfg!(debug_assertions) {
             assert!(result.is_ok());
         } else {
             assert!(result.is_err());
         }
         // Other schemes are always rejected.
-        assert!(PqProvider::new("ftp://broker.example.com/ticket", true).is_err());
-        assert!(PqProvider::new("not a url", true).is_err());
+        assert!(
+            PqProvider::new("ftp://broker.example.com/ticket", true, no_actor.clone()).is_err()
+        );
+        assert!(PqProvider::new("not a url", true, no_actor).is_err());
     }
 
     #[test]
@@ -505,5 +605,241 @@ mod tests {
         assert_eq!(response.notify, "notify-from-broker");
         assert_eq!(response.shared_secret, "ab".repeat(32));
         assert_eq!(response.remotes.len(), 1);
+    }
+
+    #[cfg(debug_assertions)]
+    fn accept_within(
+        listener: &std::net::TcpListener,
+        wait: std::time::Duration,
+    ) -> Option<std::net::TcpStream> {
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    return Some(stream);
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn read_http_body(stream: &mut std::net::TcpStream) -> String {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        let mut reader = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("request header");
+            if line.trim_end().is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().expect("content-length");
+            }
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).expect("request body");
+        String::from_utf8(body).expect("utf-8 body")
+    }
+
+    #[cfg(debug_assertions)]
+    fn http_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[cfg(debug_assertions)]
+    fn serve_requests(
+        replies: &'static [&'static str],
+    ) -> (String, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://{}/uds/rest/actor/v3/ticket/connection",
+            listener.local_addr().expect("local address")
+        );
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for reply in replies {
+                let Some(mut stream) = accept_within(&listener, std::time::Duration::from_secs(5))
+                else {
+                    break;
+                };
+                bodies.push(serde_json::from_str(&read_http_body(&mut stream)).expect("json"));
+                stream
+                    .write_all(http_response(reply).as_bytes())
+                    .expect("reply");
+            }
+            bodies
+        });
+        (url, server)
+    }
+
+    #[cfg(debug_assertions)]
+    fn serve_complete_start_and_stop() -> (String, std::thread::JoinHandle<Vec<serde_json::Value>>)
+    {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://{}/uds/rest/actor/v3/ticket/connection",
+            listener.local_addr().expect("local address")
+        );
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            let Some(mut stream) = accept_within(&listener, std::time::Duration::from_secs(5))
+            else {
+                return bodies;
+            };
+            let start: serde_json::Value =
+                serde_json::from_str(&read_http_body(&mut stream)).expect("start json");
+            let ticket = start["ticket"].as_str().expect("ticket");
+            let public_key: [u8; KEM_PUBLIC_KEY_SIZE] = general_purpose::STANDARD
+                .decode(start["kem_kyber_key"].as_str().expect("KEM key"))
+                .expect("KEM key bytes")
+                .try_into()
+                .expect("KEM key size");
+            let plaintext = serde_json::json!({
+                "remotes": [{"host": "127.0.0.1", "port": 0, "extra": {"version": 1}}],
+                "notify": "notify-ticket",
+                "shared_secret": "ab".repeat(32),
+                "enable_udp": true,
+            });
+            let encrypted = encrypt_response(&public_key, ticket, plaintext.to_string().as_bytes());
+            let reply = serde_json::json!({
+                "result": {
+                    "algorithm": encrypted.algorithm,
+                    "ciphertext": encrypted.ciphertext,
+                    "data": encrypted.data,
+                }
+            });
+            stream
+                .write_all(http_response(&reply.to_string()).as_bytes())
+                .expect("start reply");
+            bodies.push(start);
+
+            let Some(mut stream) = accept_within(&listener, std::time::Duration::from_secs(5))
+            else {
+                return bodies;
+            };
+            bodies.push(serde_json::from_str(&read_http_body(&mut stream)).expect("stop json"));
+            stream
+                .write_all(http_response(r#"{"result": null}"#).as_bytes())
+                .expect("stop reply");
+            bodies
+        });
+        (url, server)
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn start_and_stop_complete_with_the_current_actor_token() {
+        let (url, server) = serve_complete_start_and_stop();
+        let provider = PqProvider {
+            secure: true,
+            ..PqProvider::new(&url, true, std::sync::Arc::new(RotatingToken::default()))
+                .expect("provider")
+        };
+        let ticket = [b'a'; protocol::TICKET_LENGTH];
+
+        let grant = provider.start(&ticket, "10.0.0.1").await.expect("start");
+        assert_eq!(grant.notify.as_deref(), Some("notify-ticket"));
+        assert_eq!(grant.key, [0xabu8; 32]);
+        provider.stop(&grant, &SessionStats::default()).await;
+
+        let bodies = server.join().expect("broker thread");
+        assert_eq!(bodies[0]["token"], "first-token");
+        assert_eq!(bodies[1]["token"], "second-token");
+    }
+
+    #[cfg(debug_assertions)]
+    fn session_grant(notify: Option<&str>) -> SessionGrant {
+        let payload = TicketPayload::from_value(serde_json::json!({
+            "version": crate::broker::payload::PAYLOAD_VERSION,
+        }))
+        .expect("payload");
+        SessionGrant::from_payload(payload, [0u8; 32], notify.map(str::to_owned))
+    }
+
+    #[cfg(debug_assertions)]
+    #[derive(Default)]
+    struct RotatingToken(std::sync::atomic::AtomicUsize);
+
+    #[cfg(debug_assertions)]
+    impl crate::actor_token::ActorTokenSource for RotatingToken {
+        fn own_token(&self) -> Result<Option<String>> {
+            let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let token = if call == 0 {
+                "first-token"
+            } else {
+                "second-token"
+            };
+            Ok(Some(token.to_owned()))
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn start_and_stop_each_send_a_freshly_read_actor_token() {
+        let (url, server) = serve_requests(&[r#"{"error": "denied"}"#, r#"{"result": null}"#]);
+        let provider = PqProvider {
+            secure: true,
+            ..PqProvider::new(&url, true, std::sync::Arc::new(RotatingToken::default()))
+                .expect("provider")
+        };
+        let ticket = [b'a'; protocol::TICKET_LENGTH];
+
+        assert!(provider.start(&ticket, "10.0.0.1").await.is_err());
+        provider
+            .stop(
+                &session_grant(Some("notify-ticket")),
+                &SessionStats::default(),
+            )
+            .await;
+
+        let bodies = server.join().expect("broker thread");
+        assert_eq!(bodies[0]["token"], "first-token");
+        assert_eq!(bodies[1]["token"], "second-token");
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn start_and_stop_send_the_ticket_alone_when_the_actor_has_no_token() {
+        struct NoToken;
+
+        impl crate::actor_token::ActorTokenSource for NoToken {
+            fn own_token(&self) -> Result<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let (url, server) = serve_requests(&[r#"{"error": "denied"}"#, r#"{"result": null}"#]);
+        let provider = PqProvider::new(&url, true, std::sync::Arc::new(NoToken)).expect("provider");
+        let ticket = [b'a'; protocol::TICKET_LENGTH];
+
+        assert!(provider.start(&ticket, "10.0.0.1").await.is_err());
+        provider
+            .stop(
+                &session_grant(Some("notify-ticket")),
+                &SessionStats::default(),
+            )
+            .await;
+
+        let bodies = server.join().expect("broker thread");
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].get("token").is_none());
+        assert!(bodies[1].get("token").is_none());
     }
 }

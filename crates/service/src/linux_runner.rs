@@ -41,7 +41,7 @@ use transport::{EncryptedStream, TcpTransport, TransportError};
 
 use crate::broker::{
     ConnectionProvider, PqProvider, SessionCredentials, SessionGrant, SessionStats,
-    StandaloneProvider,
+    StandaloneProvider, pq_endpoint,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -785,6 +785,26 @@ fn parse_enabled_extensions(value: &str) -> Vec<String> {
     entries
 }
 
+fn linux_actor(
+    config: &server_config::ServerConfig,
+) -> Result<Option<crate::actor_token::ActorLink>> {
+    let named = config
+        .broker
+        .as_ref()
+        .map(|broker| broker.actor_config.as_path())
+        .filter(|path| !path.as_os_str().is_empty());
+    if let Some(path) = named {
+        return crate::actor_token::read_file_actor(path)
+            .map(Some)
+            .with_context(|| format!("reading the UDS actor config {}", path.display()));
+    }
+    let Some(path) = crate::actor_token::default_actor_config_path() else {
+        return Ok(None);
+    };
+    crate::actor_token::discover_file_actor(&path)
+        .with_context(|| format!("reading the UDS actor config {}", path.display()))
+}
+
 fn load_runner(options: Options) -> Result<Runner> {
     let path = server_config::find_config_file().context(
         "no uds-rp-server.toml in the working directory, next to the binary or in /etc/uds-rp",
@@ -793,10 +813,12 @@ fn load_runner(options: Options) -> Result<Runner> {
         server_config::load(&path).with_context(|| format!("loading {}", path.display()))?;
     let provider: Arc<dyn ConnectionProvider> = match config.connection_method {
         server_config::ConnectionMethod::Pq => {
-            let broker = config
-                .broker
-                .context("connection_method = \"pq\" needs a [broker] section")?;
-            Arc::new(PqProvider::new(&broker.url, broker.verify_ssl)?)
+            let endpoint = pq_endpoint(&config, linux_actor(&config)?)?;
+            Arc::new(PqProvider::new(
+                &endpoint.ticket_url,
+                endpoint.verify_ssl,
+                endpoint.tokens,
+            )?)
         }
         server_config::ConnectionMethod::Oneshot => {
             bail!("connection_method = \"oneshot\" is not supported by the linux runner");
