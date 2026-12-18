@@ -73,7 +73,8 @@ use server::synthetic::SyntheticSource;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, warn};
 use transport::{
-    DirectListener, EncryptedDatagram, EncryptedStream, ReliableTransport, UdpTransport, udp_offer,
+    DirectListener, EncryptedDatagram, EncryptedStream, ReliableTransport, UDP_CONFIRM_WAIT,
+    UdpTransport, await_udp_confirmation, confirm_udp_ack, udp_offer,
 };
 
 #[allow(clippy::struct_excessive_bools)] // a CLI switch bag
@@ -1808,6 +1809,16 @@ fn apply_codec_force(ctl: &mut ControlState, enc: &EncoderHandle, force: bool) {
     }
 }
 
+/// Cancels the display sender when the session ends. `abort()` only requests
+/// cancellation: the UDP socket the task holds is freed when the task finishes.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Answers UDP detection probes (§12.1): the client probes up to N times,
 /// so keep replying until probes stop arriving. Returns whether at least
 /// one valid probe was answered — with zero valid probes the leg must not
@@ -2670,7 +2681,7 @@ async fn serve<T: ReliableTransport>(
     .await
     .context("handshake timed out")??;
     info!("handshake done");
-    serve_stream(stream, ticket, key, args).await
+    serve_stream(stream, ticket, key, args, args.bind).await
 }
 
 /// Session body once the handshake is done (either completed locally in
@@ -2683,6 +2694,7 @@ async fn serve_stream<T: ReliableTransport + 'static>(
     ticket: &[u8; protocol::TICKET_LENGTH],
     key: &[u8; consts::KEY_LENGTH],
     args: &Args,
+    udp_bind: std::net::SocketAddr,
 ) -> Result<()> {
     if stream
         .peer_hello()
@@ -2770,8 +2782,8 @@ async fn serve_stream<T: ReliableTransport + 'static>(
     // The guard restores the user's settings on session end.
     let _effects_guard = server::sessionfx::VisualEffectsGuard::apply(args.wallpaper_off);
 
-    let mut udp_bind = args.bind;
-    udp_bind.set_port(0);
+    // The agent offers UDP on the configured listener address, whether the
+    // client is direct or arrives through a tunnel relay.
     let (pending, token) = udp_offer(&mut stream, &udp_bind.to_string(), ticket, key).await?;
 
     let clock_start = Instant::now();
@@ -2785,8 +2797,14 @@ async fn serve_stream<T: ReliableTransport + 'static>(
             let keys = protocol::crypt::derive_datagram_keys(ticket, &session_salt, key)?;
             let mut dgram = EncryptedDatagram::new(udp, &keys.s2c, &keys.c2s, &token);
             if answer_probes(&mut dgram, &first, clock_start).await? {
-                info!("display leg: UDP");
-                Some(dgram)
+                if await_udp_confirmation(&mut stream, UDP_CONFIRM_WAIT).await? {
+                    confirm_udp_ack(&mut stream).await?;
+                    info!("display leg: UDP");
+                    Some(dgram)
+                } else {
+                    info!("UDP confirmation timed out; display leg: TCP fallback");
+                    None
+                }
             } else {
                 // §18.78: zero valid probes answered — the leg is unusable
                 // even though some datagram carried the token.
@@ -2813,19 +2831,19 @@ async fn serve_stream<T: ReliableTransport + 'static>(
     tokio::spawn(stream_io(Box::new(stream), ctrl_rx, disp_rx, in_tx));
     // Split the UDP leg: the source stays in this loop (probes, mic), the
     // sink is shared with the paced display-sender task (§12.6).
-    let (udp_sink, mut udp_src, frag_tx) = match udp {
+    let (udp_sink, mut udp_src, frag_tx, _display_sender) = match udp {
         Some(dgram) => {
             let (sink, src) = dgram.into_split();
             let sink = Arc::new(Mutex::new(sink));
             let (tx, rx) = mpsc::channel::<Vec<u8>>(DISPLAY_QUEUE_DGRAMS);
-            tokio::spawn(display_sender(
+            let task = tokio::spawn(display_sender(
                 rx,
                 Arc::clone(&sink),
                 Pacer::new(pacer_rate.clone()),
             ));
-            (Some(sink), Some(src), tx)
+            (Some(sink), Some(src), tx, Some(AbortOnDrop(task)))
         }
-        None => (None, None, disp_tx),
+        None => (None, None, disp_tx, None),
     };
     let mut legs = Legs {
         udp: udp_sink,
@@ -4925,7 +4943,7 @@ async fn run() -> Result<()> {
             handoff.session_salt,
         );
         info!("serving handed-off connection");
-        serve_stream(stream, &ticket, &args.key, &args).await?;
+        serve_stream(stream, &ticket, &args.key, &args, args.bind).await?;
         return Ok(());
     }
     #[cfg(not(any(

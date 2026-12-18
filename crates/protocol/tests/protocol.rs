@@ -152,6 +152,8 @@ fn control_message_variants_roundtrip() {
         },
         ControlMessage::RequestKeyframe { display_id: 0 },
         ControlMessage::Keepalive,
+        ControlMessage::UdpConfirm,
+        ControlMessage::UdpConfirmAck,
         ControlMessage::AudioConfig {
             codec: 1,
             sample_rate: 48_000,

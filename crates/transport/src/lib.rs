@@ -33,7 +33,8 @@ mod udp;
 
 pub use datagram::{DatagramSink, DatagramSource, EncryptedDatagram};
 pub use detect::{
-    UDP_OFFER_WAIT, UdpLeg, udp_detect, udp_detect_with_progress, udp_offer, udp_probe,
+    UDP_CONFIRM_WAIT, UDP_OFFER_WAIT, UdpLeg, await_udp_confirmation, await_udp_confirmation_ack,
+    confirm_udp, confirm_udp_ack, udp_detect, udp_detect_with_progress, udp_offer, udp_probe,
 };
 pub use error::{Result, TransportError};
 pub use stream::{EncryptedStream, RecoverOutcome, StoredSession, StreamSeqs};

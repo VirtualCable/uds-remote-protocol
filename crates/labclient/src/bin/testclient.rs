@@ -808,6 +808,7 @@ async fn run() -> Result<()> {
 
     let config = ClientConfig {
         addr: args.addr,
+        udp_port: None,
         ticket: args.ticket,
         key: args.key,
         audio: args.audio,
