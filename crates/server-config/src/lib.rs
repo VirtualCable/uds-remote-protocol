@@ -86,8 +86,8 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     /// Standalone section (required when `connection_method = "standalone"`).
     pub standalone: Option<StandaloneConfig>,
-    /// Broker section (required when `connection_method = "pq"`; used by
-    /// the service, not by the reference server).
+    /// Broker section used by the service when `connection_method = "pq"`.
+    /// An installed actor supplies these values instead; this section is then optional.
     pub broker: Option<BrokerConfig>,
     /// Quality policy (`[quality]` table, §18.69): ceilings, hard floors,
     /// pressure weights and the level table. Defaults reproduce the fixed
@@ -678,6 +678,9 @@ pub struct BrokerConfig {
     pub url: String,
     /// Verify the broker's TLS certificate (keep `true` in production).
     pub verify_ssl: bool,
+    /// Linux only: the UDS actor's TOML file. Empty means the actor's default
+    /// path. Windows reads the actor's registry value and ignores this key.
+    pub actor_config: std::path::PathBuf,
 }
 
 impl Default for BrokerConfig {
@@ -685,6 +688,7 @@ impl Default for BrokerConfig {
         Self {
             url: String::new(),
             verify_ssl: true,
+            actor_config: std::path::PathBuf::new(),
         }
     }
 }

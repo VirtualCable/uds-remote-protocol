@@ -28,6 +28,7 @@ libcrux-ml-kem.workspace = true
 rand.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
@@ -60,6 +61,7 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Networking_WinSock",
+    "Win32_System_Registry",
 ] }
 
 [[bin]]

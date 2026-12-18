@@ -25,6 +25,8 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use udscredprov::logic::Credentials;
 
+use crate::broker::pq_endpoint;
+
 /// Fixed session parameters resolved from the standalone configuration.
 #[derive(Clone)]
 pub struct StandaloneRuntime {
@@ -125,18 +127,26 @@ pub fn load() -> Option<Runtime> {
     }
 }
 
-/// Broker-backed mode from the `[broker]` section.
+/// Broker-backed mode from the installed actor or the `[broker]` section.
 fn load_pq(path: &std::path::Path, config: &server_config::ServerConfig) -> Option<PqRuntime> {
-    let broker_config = match &config.broker {
-        Some(broker) if !broker.url.is_empty() => broker,
-        _ => {
-            warn!(path = %path.display(), "pq mode without a complete [broker] section (url); ignoring the config");
+    let actor = match crate::actor_token::discover_registry_actor() {
+        Ok(actor) => actor,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), path = %path.display(), "cannot read the UDS actor; ignoring the config");
+            return None;
+        }
+    };
+    let endpoint = match pq_endpoint(config, actor) {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), path = %path.display(), "pq mode without a usable broker; ignoring the config");
             return None;
         }
     };
     let provider = match crate::broker::PqProvider::new(
-        &broker_config.url,
-        broker_config.verify_ssl,
+        &endpoint.ticket_url,
+        endpoint.verify_ssl,
+        endpoint.tokens,
     ) {
         Ok(provider) => provider,
         Err(err) => {
@@ -144,7 +154,7 @@ fn load_pq(path: &std::path::Path, config: &server_config::ServerConfig) -> Opti
             return None;
         }
     };
-    info!(path = %path.display(), bind = %config.bind, url = %broker_config.url, "pq mode: tickets validated against the broker");
+    info!(path = %path.display(), bind = %config.bind, url = %endpoint.ticket_url, "pq mode: tickets validated against the broker");
     Some(PqRuntime {
         provider: Arc::new(provider),
         bind: config.bind.to_string(),

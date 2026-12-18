@@ -12,9 +12,10 @@
 //!   local TOML; the fixed ticket is validated by constant-time compare.
 //!   This is the reference/broker-less mode used in the lab.
 //! - **pq** ([`PqProvider`]): the service calls the UDS broker — the
-//!   `connection` kind of the `actor/v3` `ticket` action, authenticated
-//!   with the ticket itself — with the ticket the client presented in its
-//!   Hello, and gets back a [`SessionGrant`]: the per-session PSK (the
+//!   `connection` kind of the `actor/v3` `ticket` action — with the ticket
+//!   the client presented in its Hello and, when available, the actor's
+//!   `own_token`. Standard tickets require that token; Unmanaged tickets
+//!   stand on their own. The broker returns a [`SessionGrant`]: the per-session PSK (the
 //!   broker response's `shared_secret`), auto-logon credentials and
 //!   session parameters (`remotes[0].extra`). The payload schema is ours
 //!   (`payload` module).
@@ -27,10 +28,12 @@
 mod payload;
 mod pq;
 mod standalone;
+mod target;
 
 pub use payload::{ChannelPolicy, DisplayPolicy, SessionCredentials, SessionGrant, TicketPayload};
 pub use pq::PqProvider;
 pub use standalone::StandaloneProvider;
+pub use target::pq_endpoint;
 
 use anyhow::Result;
 
