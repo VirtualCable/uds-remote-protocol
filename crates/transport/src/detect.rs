@@ -5,8 +5,8 @@
 // Author: Andres Schumann, aschumann at virtualcable dot es
 
 //! UDP leg detection (§4.2): after the TCP handshake, the server offers a
-//! UDP endpoint and the client probes it. Lossy channels only move to UDP
-//! when a valid `ProbeAck` comes back; otherwise everything stays on TCP.
+//! UDP endpoint and the client probes it. Lossy channels move to UDP only
+//! after a valid `ProbeAck` and a reliable `UdpConfirm`/`UdpConfirmAck` exchange.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -112,6 +112,7 @@ pub async fn udp_detect<T: ReliableTransport>(
         max_attempts,
         timeout,
         UDP_OFFER_WAIT,
+        None,
         |_| {},
     )
     .await
@@ -121,6 +122,9 @@ pub async fn udp_detect<T: ReliableTransport>(
 /// a while bringing the console up (autologon, mode change) before it offers
 /// the datagram leg; the bound keeps a silent server from holding the client.
 pub const UDP_OFFER_WAIT: Duration = Duration::from_secs(60);
+
+/// How long each peer waits for reliable UDP activation confirmation.
+pub const UDP_CONFIRM_WAIT: Duration = Duration::from_secs(3);
 
 /// [`udp_detect`] that also reports the server's `SessionProgress` stages sent
 /// while it waits for the UDP offer, instead of treating them as a protocol
@@ -135,6 +139,7 @@ pub async fn udp_detect_with_progress<T: ReliableTransport>(
     max_attempts: u32,
     timeout: Duration,
     offer_wait: Duration,
+    probe_port: Option<u16>,
     mut on_progress: impl FnMut(u8),
 ) -> Result<Option<UdpLeg<UdpTransport>>> {
     let offer = tokio::time::timeout(offer_wait, await_udp_offer(stream, &mut on_progress))
@@ -155,7 +160,7 @@ pub async fn udp_detect_with_progress<T: ReliableTransport>(
         ticket,
         &salt,
         secret,
-        port,
+        probe_port.unwrap_or(port),
         token,
         clock,
         max_attempts,
@@ -222,6 +227,75 @@ async fn await_udp_offer<T: ReliableTransport>(
             other => return Err(TransportError::UnexpectedMessage(format!("{other:?}"))),
         }
     }
+}
+
+/// Confirms over the reliable stream that a valid `ProbeAck` arrived. Display
+/// traffic must not move to UDP until the server receives this message.
+pub async fn confirm_udp<T: ReliableTransport>(stream: &mut EncryptedStream<T>) -> Result<()> {
+    stream
+        .send(channel::CONTROL, &ControlMessage::UdpConfirm.encode()?)
+        .await
+}
+
+/// Acknowledges a valid client `UdpConfirm` over the reliable stream.
+pub async fn confirm_udp_ack<T: ReliableTransport>(stream: &mut EncryptedStream<T>) -> Result<()> {
+    stream
+        .send(channel::CONTROL, &ControlMessage::UdpConfirmAck.encode()?)
+        .await
+}
+
+async fn await_udp_message<T: ReliableTransport>(
+    stream: &mut EncryptedStream<T>,
+    timeout: Duration,
+    expected: fn(&ControlMessage) -> bool,
+) -> Result<bool> {
+    let wait = async {
+        let mut buf = [0u8; 64];
+        loop {
+            let (ch, n) = stream.recv_into(&mut buf).await?;
+            if ch != channel::CONTROL {
+                return Err(TransportError::UnexpectedMessage(format!("channel {ch:?}")));
+            }
+            let msg = ControlMessage::decode(&buf[..n])?;
+            if expected(&msg) {
+                return Ok(true);
+            }
+            match msg {
+                ControlMessage::Keepalive | ControlMessage::SessionProgress { .. } => {}
+                other => {
+                    return Err(TransportError::UnexpectedMessage(format!("{other:?}")));
+                }
+            }
+        }
+    };
+    match tokio::time::timeout(timeout, wait).await {
+        Ok(result) => result,
+        Err(_) => Ok(false),
+    }
+}
+
+/// Waits for the client's reliable UDP activation confirmation. A timeout
+/// returns `false`: the server keeps display traffic on the reliable stream.
+pub async fn await_udp_confirmation<T: ReliableTransport>(
+    stream: &mut EncryptedStream<T>,
+    timeout: Duration,
+) -> Result<bool> {
+    await_udp_message(stream, timeout, |msg| {
+        matches!(msg, ControlMessage::UdpConfirm)
+    })
+    .await
+}
+
+/// Waits for the server's reliable UDP activation acknowledgement. A timeout
+/// returns `false`: the client keeps display traffic on the reliable stream.
+pub async fn await_udp_confirmation_ack<T: ReliableTransport>(
+    stream: &mut EncryptedStream<T>,
+    timeout: Duration,
+) -> Result<bool> {
+    await_udp_message(stream, timeout, |msg| {
+        matches!(msg, ControlMessage::UdpConfirmAck)
+    })
+    .await
 }
 
 #[cfg(test)]

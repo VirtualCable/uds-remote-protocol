@@ -15,7 +15,8 @@ use protocol::crypt::{consts, derive_datagram_keys};
 use protocol::{ControlMessage, Probe, ProbeAck, SESSION_STAGE_DISPLAY, channel};
 use transport::{
     Connector, DirectConnector, DirectListener, EncryptedDatagram, EncryptedStream, Target,
-    TransportError, udp_detect, udp_detect_with_progress, udp_offer,
+    TransportError, await_udp_confirmation, await_udp_confirmation_ack, confirm_udp,
+    confirm_udp_ack, udp_detect, udp_detect_with_progress, udp_offer,
 };
 
 fn ticket() -> [u8; consts::TICKET_LENGTH] {
@@ -217,6 +218,7 @@ async fn udp_detection_reports_progress_sent_before_the_offer() {
         3,
         Duration::from_millis(300),
         Duration::from_secs(60),
+        None,
         |stage| stages.lock().unwrap().push(stage),
     )
     .await
@@ -263,6 +265,7 @@ async fn udp_detection_gives_up_when_no_offer_arrives() {
         3,
         Duration::from_millis(300),
         Duration::from_millis(200),
+        None,
         |_| {},
     )
     .await;
@@ -310,6 +313,7 @@ async fn progress_on_another_channel_is_not_accepted() {
         3,
         Duration::from_millis(300),
         Duration::from_secs(60),
+        None,
         |stage| stages.lock().unwrap().push(stage),
     )
     .await;
@@ -403,4 +407,142 @@ async fn udp_offer_falls_back_when_the_preferred_port_is_busy() {
     assert!(leg.is_some(), "the fallback port must answer the probe");
     assert_ne!(server.await.unwrap(), busy_addr.port());
     drop(busy);
+}
+
+async fn serve_udp_confirmation(
+    addr_tx: tokio::sync::oneshot::Sender<SocketAddr>,
+    confirmation_timeout: Duration,
+) -> bool {
+    let listener = DirectListener::bind("127.0.0.1:0").await.unwrap();
+    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+    let (raw, _) = listener.accept().await.unwrap();
+    let mut stream = EncryptedStream::server_handshake(raw, &secret(), None)
+        .await
+        .unwrap();
+    let (pending, token) = udp_offer(&mut stream, "127.0.0.1:0", &ticket(), &secret())
+        .await
+        .unwrap();
+    let salt = *stream.session_salt().expect("session salt");
+    let _leg = answer_probe(salt, pending, token).await;
+    let confirmed = await_udp_confirmation(&mut stream, confirmation_timeout)
+        .await
+        .unwrap();
+    if confirmed {
+        confirm_udp_ack(&mut stream).await.unwrap();
+    }
+    stream
+        .send(
+            channel::CONTROL,
+            &ControlMessage::Keepalive.encode().unwrap(),
+        )
+        .await
+        .unwrap();
+    confirmed
+}
+
+#[tokio::test]
+async fn udp_confirmation_activates_the_leg_on_both_peers() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_udp_confirmation(tx, Duration::from_secs(1)));
+    let addr = rx.await.unwrap();
+    let mut stream = client_stream(addr).await;
+    let leg = udp_detect(
+        &mut stream,
+        addr.ip(),
+        &ticket(),
+        &secret(),
+        micros,
+        1,
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap();
+    assert!(leg.is_some());
+
+    confirm_udp(&mut stream).await.unwrap();
+    assert!(
+        await_udp_confirmation_ack(&mut stream, Duration::from_secs(1))
+            .await
+            .unwrap()
+    );
+
+    assert!(server.await.unwrap());
+    let mut buf = [0u8; 64];
+    let (ch, n) = stream.recv_into(&mut buf).await.unwrap();
+    assert_eq!(ch, channel::CONTROL);
+    assert_eq!(
+        ControlMessage::decode(&buf[..n]).unwrap(),
+        ControlMessage::Keepalive
+    );
+}
+
+#[tokio::test]
+async fn missing_udp_confirmation_keeps_the_reliable_stream_usable() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_udp_confirmation(tx, Duration::from_millis(50)));
+    let addr = rx.await.unwrap();
+    let mut stream = client_stream(addr).await;
+    let leg = udp_detect(
+        &mut stream,
+        addr.ip(),
+        &ticket(),
+        &secret(),
+        micros,
+        1,
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap();
+    assert!(leg.is_some());
+
+    assert!(!server.await.unwrap());
+    let mut buf = [0u8; 64];
+    let (ch, n) = stream.recv_into(&mut buf).await.unwrap();
+    assert_eq!(ch, channel::CONTROL);
+    assert_eq!(
+        ControlMessage::decode(&buf[..n]).unwrap(),
+        ControlMessage::Keepalive
+    );
+}
+
+#[tokio::test]
+async fn udp_detection_can_probe_the_local_relay_instead_of_the_offered_port() {
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+    let (relay_tx, relay_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let relay = transport::UdpTransport::accept_first("127.0.0.1:0").unwrap();
+        relay_tx.send(relay.local_addr().unwrap().port()).unwrap();
+        let listener = DirectListener::bind("127.0.0.1:0").await.unwrap();
+        addr_tx.send(listener.local_addr().unwrap()).unwrap();
+        let (raw, _) = listener.accept().await.unwrap();
+        let mut stream = EncryptedStream::server_handshake(raw, &secret(), None)
+            .await
+            .unwrap();
+        let (offered, token) = udp_offer(&mut stream, "127.0.0.1:0", &ticket(), &secret())
+            .await
+            .unwrap();
+        drop(offered);
+        let salt = *stream.session_salt().expect("session salt");
+        let _leg = answer_probe(salt, relay, token).await;
+    });
+    let addr = addr_rx.await.unwrap();
+    let relay_port = relay_rx.await.unwrap();
+    let mut stream = client_stream(addr).await;
+    let leg = udp_detect_with_progress(
+        &mut stream,
+        addr.ip(),
+        &ticket(),
+        &secret(),
+        micros,
+        1,
+        Duration::from_millis(300),
+        Duration::from_secs(1),
+        Some(relay_port),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert!(leg.is_some(), "the probe must reach the local relay");
+    server.await.unwrap();
 }

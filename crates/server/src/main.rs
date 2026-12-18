@@ -73,7 +73,8 @@ use server::synthetic::SyntheticSource;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, warn};
 use transport::{
-    DirectListener, EncryptedDatagram, EncryptedStream, ReliableTransport, UdpTransport, udp_offer,
+    DirectListener, EncryptedDatagram, EncryptedStream, ReliableTransport, UDP_CONFIRM_WAIT,
+    UdpTransport, await_udp_confirmation, confirm_udp_ack, udp_offer,
 };
 
 #[allow(clippy::struct_excessive_bools)] // a CLI switch bag
@@ -2680,16 +2681,7 @@ async fn serve<T: ReliableTransport>(
     .await
     .context("handshake timed out")??;
     info!("handshake done");
-    serve_stream(stream, ticket, key, args, direct_udp_bind(args.bind)).await
-}
-
-/// Where a direct session offers its UDP leg: the TCP address with a port the
-/// OS picks, as before the tunnel work. Tunnel sessions use the agent's TCP
-/// port instead (see `serve_stream`).
-fn direct_udp_bind(bind: std::net::SocketAddr) -> std::net::SocketAddr {
-    let mut udp_bind = bind;
-    udp_bind.set_port(0);
-    udp_bind
+    serve_stream(stream, ticket, key, args, args.bind).await
 }
 
 /// Session body once the handshake is done (either completed locally in
@@ -2790,9 +2782,8 @@ async fn serve_stream<T: ReliableTransport + 'static>(
     // The guard restores the user's settings on session end.
     let _effects_guard = server::sessionfx::VisualEffectsGuard::apply(args.wallpaper_off);
 
-    // The tunnel relays datagrams to the port the ticket names, which is the
-    // agent's TCP port, so a tunnel session's UDP leg listens on that port.
-    // A direct session offers an ephemeral port, as in v5.0.
+    // The agent offers UDP on the configured listener address, whether the
+    // client is direct or arrives through a tunnel relay.
     let (pending, token) = udp_offer(&mut stream, &udp_bind.to_string(), ticket, key).await?;
 
     let clock_start = Instant::now();
@@ -2806,8 +2797,14 @@ async fn serve_stream<T: ReliableTransport + 'static>(
             let keys = protocol::crypt::derive_datagram_keys(ticket, &session_salt, key)?;
             let mut dgram = EncryptedDatagram::new(udp, &keys.s2c, &keys.c2s, &token);
             if answer_probes(&mut dgram, &first, clock_start).await? {
-                info!("display leg: UDP");
-                Some(dgram)
+                if await_udp_confirmation(&mut stream, UDP_CONFIRM_WAIT).await? {
+                    confirm_udp_ack(&mut stream).await?;
+                    info!("display leg: UDP");
+                    Some(dgram)
+                } else {
+                    info!("UDP confirmation timed out; display leg: TCP fallback");
+                    None
+                }
             } else {
                 // §18.78: zero valid probes answered — the leg is unusable
                 // even though some datagram carried the token.
@@ -5100,18 +5097,5 @@ mod broker_preset_tests {
             broker_preset_or_ladder("vp9-balanced".to_string()),
             "vp9-balanced"
         );
-    }
-}
-
-#[cfg(test)]
-mod direct_udp_bind_tests {
-    use super::direct_udp_bind;
-
-    #[test]
-    fn direct_sessions_keep_the_address_and_take_an_ephemeral_port() {
-        let bind: std::net::SocketAddr = "192.0.2.10:14433".parse().unwrap();
-        let offer = direct_udp_bind(bind);
-        assert_eq!(offer.ip(), bind.ip());
-        assert_eq!(offer.port(), 0);
     }
 }

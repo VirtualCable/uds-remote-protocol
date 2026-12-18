@@ -26,8 +26,9 @@ use protocol::fragment::Reassembler;
 use protocol::{self, ControlMessage, CursorMessage, channel};
 use tracing::{debug, info, warn};
 use transport::{
-    Connector, DirectConnector, EncryptedStream, ReliableTransport, Target, UDP_OFFER_WAIT, UdpLeg,
-    UdpTransport, udp_detect_with_progress, udp_probe,
+    Connector, DirectConnector, EncryptedStream, ReliableTransport, Target, UDP_CONFIRM_WAIT,
+    UDP_OFFER_WAIT, UdpLeg, UdpTransport, await_udp_confirmation_ack, confirm_udp,
+    udp_detect_with_progress, udp_probe,
 };
 
 use crate::audio::{AudioClient, AudioSpec};
@@ -113,6 +114,8 @@ impl std::fmt::Debug for SessionCredentials {
 pub struct ClientConfig {
     /// Server address (direct, or the launcher's local tunnel endpoint).
     pub addr: SocketAddr,
+    /// Local UDP relay port when tunneled; `None` uses the port in `UdpOffer`.
+    pub udp_port: Option<u16>,
     /// Session ticket delivered out of band (§6.3.1).
     pub ticket: [u8; protocol::TICKET_LENGTH],
     /// Shared secret delivered out of band (§6.3.1).
@@ -253,14 +256,14 @@ impl Session {
         let session_salt = *stream
             .session_salt()
             .ok_or_else(|| anyhow::anyhow!("no session salt from the server"))?;
-        let leg = match early_offer {
+        let mut leg = match early_offer {
             Some((port, token)) => {
                 udp_probe(
                     self.config.addr.ip(),
                     &self.config.ticket,
                     &session_salt,
                     &self.config.key,
-                    port,
+                    self.config.udp_port.unwrap_or(port),
                     token,
                     clock,
                     3,
@@ -278,11 +281,13 @@ impl Session {
                     3,
                     Duration::from_millis(500),
                     UDP_OFFER_WAIT,
+                    self.config.udp_port,
                     status_reporter(&self.events),
                 )
                 .await?
             }
         };
+        self.confirm_leg(&mut stream, &mut leg).await?;
         log_display_leg(leg.as_ref());
         if !emit(&self.events, ClientEvent::Connected { udp: leg.is_some() }) {
             return Ok(());
@@ -306,6 +311,22 @@ impl Session {
             Some(leg) => self.udp_loop(leg, stream, clock_start, &mut core).await,
             None => self.tcp_loop(stream, clock_start, &mut core).await,
         }
+    }
+
+    /// Waits for the server acknowledgement before entering the UDP loop. An
+    /// acknowledgement timeout keeps this client on TCP; a late one is ignored.
+    async fn confirm_leg(
+        &mut self,
+        stream: &mut EncryptedStream<Box<dyn ReliableTransport>>,
+        leg: &mut Option<UdpLeg<UdpTransport>>,
+    ) -> Result<()> {
+        if leg.is_some() {
+            confirm_udp(stream).await?;
+            if !await_udp_confirmation_ack(stream, UDP_CONFIRM_WAIT).await? {
+                *leg = None;
+            }
+        }
+        Ok(())
     }
 
     /// §18.53 pre-session gate, run right after the handshake: waits for

@@ -18,7 +18,10 @@ use client::{ClientCommand, ClientConfig, ClientEvent, Session};
 use codec::{RawEncoder, VideoEncoder, VideoFrame};
 use protocol::fragment::Fragmenter;
 use protocol::{ControlMessage, CursorMessage, InputMessage, Probe, ProbeAck, channel};
-use transport::{DirectListener, EncryptedDatagram, EncryptedStream, UdpTransport, udp_offer};
+use transport::{
+    DirectListener, EncryptedDatagram, EncryptedStream, UdpTransport, await_udp_confirmation,
+    confirm_udp_ack, udp_offer,
+};
 
 /// Per-session salt (the server sends a fresh one per handshake).
 const TICKET: [u8; protocol::TICKET_LENGTH] = [0x42; protocol::TICKET_LENGTH];
@@ -97,6 +100,11 @@ async fn serve_udp(listener: DirectListener, got_input: flume::Sender<()>) -> Re
     if let Some((channel::CONTROL, n)) = dgram.decrypt_received(&first, &mut plain)? {
         answer_probe(&mut dgram, &plain[..n], clock_start).await?;
     }
+    assert!(
+        await_udp_confirmation(&mut stream, Duration::from_secs(1)).await?,
+        "the client must confirm UDP over the reliable stream"
+    );
+    confirm_udp_ack(&mut stream).await?;
 
     // Announce the display, then send frames and cursor state (§8.4/§10).
     // DisplayInfo goes over the UDP leg like the real server's send_control;
@@ -209,6 +217,7 @@ async fn session_delivers_frames_cursor_and_input_end_to_end() -> Result<()> {
     let (events_tx, events_rx) = flume::bounded(client::EVENT_CHANNEL_CAPACITY);
     let config = ClientConfig {
         addr,
+        udp_port: None,
         ticket: TICKET,
         key: KEY,
         audio: false,
@@ -304,6 +313,7 @@ async fn session_falls_back_to_tcp_when_udp_is_silent() -> Result<()> {
     let (events_tx, events_rx) = flume::bounded(client::EVENT_CHANNEL_CAPACITY);
     let config = ClientConfig {
         addr,
+        udp_port: None,
         ticket: TICKET,
         key: KEY,
         audio: false,
@@ -389,6 +399,7 @@ async fn tcp_fallback_asks_for_a_keyframe_when_a_delta_cannot_decode() -> Result
     let (events_tx, events_rx) = flume::bounded(client::EVENT_CHANNEL_CAPACITY);
     let config = ClientConfig {
         addr,
+        udp_port: None,
         ticket: TICKET,
         key: KEY,
         audio: false,

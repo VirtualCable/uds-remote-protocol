@@ -287,6 +287,15 @@ pub enum ControlMessage {
         /// Password.
         password: String,
     },
+    /// UDP activation confirmation, client → server: a valid `ProbeAck` has
+    /// arrived, so both peers may move display traffic to UDP. Until this
+    /// message arrives, the server keeps display traffic on the reliable
+    /// stream and a lost `ProbeAck` cannot split the transport selection.
+    UdpConfirm,
+    /// UDP activation acknowledgement, server → client: the `UdpConfirm` was
+    /// accepted and the server is about to send display traffic over UDP.
+    /// The client waits for this message before entering its UDP loop.
+    UdpConfirmAck,
 }
 
 /// Maximum length of each `SessionCredentials` field on the wire (bytes).

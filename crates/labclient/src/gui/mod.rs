@@ -418,6 +418,7 @@ fn spawn_session(
         .map_err(|_| "bad key: expected 64 hex chars (32 bytes)".to_string())?;
     let config = ClientConfig {
         addr,
+        udp_port: None,
         ticket: ticket_bytes(&form.ticket),
         key,
         audio: flags.audio,
