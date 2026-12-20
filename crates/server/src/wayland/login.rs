@@ -725,9 +725,7 @@ impl GnomeSession {
 fn end_gnome_session(compositor: &mut Child, log_out: impl FnOnce() -> bool) {
     let alive = matches!(compositor.try_wait(), Ok(None));
     let started = if alive {
-        libc::pid_t::try_from(compositor.id())
-            .map(tree_victims)
-            .unwrap_or_default()
+        libc::pid_t::try_from(compositor.id()).map_or_default(tree_victims)
     } else {
         Vec::new()
     };
