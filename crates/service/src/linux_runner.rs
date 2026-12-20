@@ -904,7 +904,7 @@ fn serve_connection(
 
     let key = grant.key;
     let wallpaper_off = grant.wallpaper_off;
-    let channels = grant.channels;
+    let mut channels = grant.channels;
     let display_policy = grant.display.as_ref();
     let video = grant.video.as_ref();
     let credentials = logon.context("the ticket carries no logon credentials")?;
@@ -990,6 +990,15 @@ fn serve_connection(
             session_desktop.preferred_x11,
             &runner.xkb,
         );
+    }
+
+    let printer = if channels.printer {
+        start_printer(&account)
+    } else {
+        None
+    };
+    if printer.is_none() {
+        channels.printer = false;
     }
 
     runtime.block_on(stream.send(
@@ -1259,6 +1268,50 @@ async fn settle_abandoned<P: ConnectionProvider + ?Sized + 'static>(
     if let Some(grant) = grant {
         provider.stop(&grant, &SessionStats::default()).await;
     }
+}
+
+fn start_printer(account: &Account) -> Option<(crate::linux_printer::CupsQueue, SessionSpool)> {
+    let path = server::cups_backend::spool_path(&account.runtime_dir);
+    match fs::remove_dir_all(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(path = %path.display(), %error, "cannot clear the previous print spool");
+            return None;
+        }
+    }
+    let path_arg = path.to_string_lossy().into_owned();
+    let created = run_as_user(
+        &account.user,
+        &[],
+        "/usr/bin/install",
+        &["-d", "-m", "0700", &path_arg],
+    );
+    match created {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            warn!(
+                path = %path.display(),
+                stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                "cannot create the session print spool"
+            );
+            return None;
+        }
+        Err(error) => {
+            warn!(path = %path.display(), %error, "cannot create the session print spool");
+            return None;
+        }
+    }
+    let spool = SessionSpool(path);
+    let queue = match crate::linux_printer::CupsQueue::create(&account.user, account.uid) {
+        Ok(queue) => queue,
+        Err(error) => {
+            warn!(user = %account.user, error = %format!("{error:#}"), "printer redirection unavailable");
+            return None;
+        }
+    };
+    info!(user = %account.user, "printer redirection active");
+    Some((queue, spool))
 }
 
 fn login(

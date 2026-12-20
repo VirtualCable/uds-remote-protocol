@@ -5,8 +5,8 @@
 
 //! UDS Remote Protocol orchestrator service library.
 //!
-//! All real functionality is Windows-only; on other platforms this crate is
-//! an empty shell so the workspace still builds and lints cleanly.
+//! Service functionality is implemented for Windows and Linux; other platforms
+//! retain a minimal shell so the workspace still builds and lints cleanly.
 
 pub mod actor_token;
 #[cfg(windows)]
@@ -20,7 +20,9 @@ mod console_fsm;
 mod credprov;
 #[cfg(windows)]
 mod install;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub mod linux_printer;
+#[cfg(target_os = "linux")]
 pub mod linux_runner;
 #[cfg(windows)]
 mod listener;
