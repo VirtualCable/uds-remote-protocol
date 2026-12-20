@@ -12,7 +12,7 @@
 use std::fs;
 use std::io;
 use std::net::Shutdown;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,7 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/uds-rp/smartcard/0.sock";
 /// Descriptor used by the runner to pass the listener before dropping root.
 pub const INHERITED_FD: RawFd = 4;
 
+const DEFAULT_ROOT_PATH: &str = "/run/uds-rp";
 const SCARD_SHARE_SHARED: u32 = 2;
 const SCARD_PROTOCOL_ANY: u32 = 0x3;
 const SCARD_LEAVE_CARD: u32 = 0;
@@ -47,6 +48,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn create_socket_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+fn protect_default_socket_dir(path: &Path) -> Result<()> {
+    create_socket_dir(path).with_context(|| format!("creating {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("protecting {}", path.display()))
 }
 
 /// Root-owned listening socket and its filesystem cleanup guard.
@@ -62,7 +76,14 @@ impl SmartcardListener {
     pub fn bind(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            if path == Path::new(DEFAULT_SOCKET_PATH) {
+                protect_default_socket_dir(Path::new(DEFAULT_ROOT_PATH))?;
+                protect_default_socket_dir(parent)?;
+            } else {
+                // A custom parent may be shared; only new directories are ours to restrict.
+                create_socket_dir(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
         }
         remove_existing_socket(&path)?;
         let listener =
@@ -529,6 +550,33 @@ mod tests {
         drop(listener);
         std::fs::write(&path, b"not a socket").unwrap();
         assert!(SmartcardListener::bind(&path).is_err());
+    }
+
+    #[test]
+    fn listener_creates_private_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("uds-rp");
+        let parent = root.join("smartcard");
+        let listener = SmartcardListener::bind(parent.join("0.sock")).unwrap();
+
+        for path in [&root, &parent] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{} is not private", path.display());
+        }
+        drop(listener);
+    }
+
+    #[test]
+    fn default_directory_permissions_are_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uds-rp");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        protect_default_socket_dir(&path).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
