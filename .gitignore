@@ -15,3 +15,7 @@ opencode.jsonc
 .github/instructions/
 .audit/
 strix_runs/
+/*graphify*
+# Local lab deployment helpers
+/scripts/deploy-vm.sh
+/scripts/build-windows.sh

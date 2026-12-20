@@ -1202,9 +1202,9 @@ pub fn find_config_file() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// A private test key (NOT the value published in the example config:
+    /// A synthetic test key (NOT the value published in the example config:
     /// that one is rejected on purpose, see `resolve_shared_key`).
-    const KEY_HEX: &str = "1f7c3a9d5e2b8c6f0a4d1e7b3c9f5a2d6e8b0c4f2a1d3e5b7c9f1a3d5e7b9c0d";
+    const KEY_HEX: &str = "4242424242424242424242424242424242424242424242424242424242424242";
 
     #[test]
     fn rejects_the_published_example_key() {
@@ -1223,9 +1223,9 @@ mod tests {
     }
 
     #[test]
-    fn accepts_a_private_key() {
-        let key = resolve_shared_key(KEY_HEX).expect("a private key is accepted");
-        assert_eq!(key[0], 0x1f);
+    fn accepts_a_synthetic_test_key() {
+        let key = resolve_shared_key(KEY_HEX).expect("a synthetic test key is accepted");
+        assert_eq!(key[0], 0x42);
     }
 
     #[test]
