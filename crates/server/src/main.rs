@@ -190,7 +190,7 @@ fn parse_args() -> Result<Args> {
         mic_sink: "null".to_string(),
         cam_sink: "null".to_string(),
         spool: None,
-        printer_spool: Some(server::printer::PrinterSpool::default_dir()),
+        printer_spool: server::printer::PrinterSpool::default_dir(),
         stats_csv: None,
         allow_lock: false,
         wallpaper_off: false,

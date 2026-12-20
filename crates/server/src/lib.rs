@@ -27,6 +27,8 @@ pub mod cam;
 pub mod cam_vcam;
 pub mod capture;
 pub mod clipboard;
+#[cfg(target_os = "linux")]
+pub mod cups_backend;
 pub mod display_mode;
 pub use server_config as config;
 #[cfg(all(windows, feature = "windows-capture"))]

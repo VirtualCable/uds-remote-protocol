@@ -81,7 +81,7 @@ pub struct PrinterSpool {
 impl PrinterSpool {
     /// Opens (creating if needed) the spool directory.
     pub fn open(dir: PathBuf) -> std::io::Result<Self> {
-        fs::create_dir_all(&dir)?;
+        create_spool_directory(&dir)?;
         Ok(Self {
             dir,
             queue: VecDeque::new(),
@@ -91,14 +91,24 @@ impl PrinterSpool {
         })
     }
 
-    /// Default spool: `C:\ProgramData\UdsRp\print-spool` on Windows,
-    /// `<temp>/uds-print-spool` elsewhere (dev convenience).
+    /// Default spool: `C:\ProgramData\UdsRp\print-spool` on Windows and the
+    /// session-private CUPS spool on Linux. A Linux agent without a runtime
+    /// directory gets no printer spool. The temporary path elsewhere is a
+    /// development convenience.
     #[must_use]
-    pub fn default_dir() -> PathBuf {
-        if cfg!(windows) {
-            PathBuf::from(r"C:\ProgramData\UdsRp\print-spool")
-        } else {
-            std::env::temp_dir().join("uds-print-spool")
+    pub fn default_dir() -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|runtime| crate::cups_backend::spool_path(Path::new(&runtime)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Some(if cfg!(windows) {
+                PathBuf::from(r"C:\ProgramData\UdsRp\print-spool")
+            } else {
+                std::env::temp_dir().join("uds-print-spool")
+            })
         }
     }
 
@@ -120,11 +130,18 @@ impl PrinterSpool {
     ///    (guards slow writers everywhere, including non-Windows).
     pub fn scan(&mut self) {
         let watch = self.dir.join(PORT_FILE_NAME);
-        if !watch.exists() {
-            self.last_size = None;
-            return;
-        }
-        let size = fs::metadata(&watch).map_or(0, |m| m.len());
+        let size = match fs::symlink_metadata(&watch) {
+            Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
+            Ok(_) => {
+                debug!(path = %watch.display(), "ignoring a non-regular print job");
+                self.last_size = None;
+                return;
+            }
+            Err(_) => {
+                self.last_size = None;
+                return;
+            }
+        };
         if size == 0 || self.last_size != Some(size) {
             self.last_size = Some(size);
             return; // New, growing, or just appeared: wait one more tick.
@@ -168,7 +185,7 @@ impl PrinterSpool {
             };
             let id = self.next_job_id;
             self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
-            match File::open(&path).and_then(|f| f.metadata().map(|m| (f, m.len()))) {
+            match open_job_file(&path).and_then(|f| f.metadata().map(|m| (f, m.len()))) {
                 Ok((file, size)) => {
                     info!(id, path = %path.display(), size, "streaming print job");
                     out.push(PrinterMessage::CreateJob {
@@ -258,11 +275,55 @@ impl PrinterSpool {
 }
 
 /// True when `dir` looks like a printer spool the installer set up: the
-/// directory exists. (The queue itself is an OS object; if it is missing no
-/// file ever appears and the watcher just idles.)
+/// directory exists and is not a symlink. (The queue itself is an OS object;
+/// if it is missing no file ever appears and the watcher just idles.)
 #[must_use]
 pub fn spool_present(dir: &Path) -> bool {
-    dir.is_dir()
+    fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.file_type().is_dir())
+}
+
+#[cfg(target_os = "linux")]
+fn create_spool_directory(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) => {
+            let valid =
+                metadata.file_type().is_dir() && metadata.uid() == unsafe { libc::geteuid() };
+            if !valid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the print spool is not a directory owned by the session user",
+                ));
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_spool_directory(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn open_job_file(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_job_file(path: &Path) -> std::io::Result<File> {
+    File::open(path)
 }
 
 /// Exclusive-open probe: true only when nothing else holds `path` open.
@@ -347,6 +408,21 @@ mod tests {
         assert!(!spool.has_pending());
         // The spooled file is cleaned up after streaming.
         assert!(fs::read_dir(&dir).expect("dir").next().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlinked_job_is_ignored() {
+        let (dir, mut spool) = spool("symlink");
+        let target = dir.join("outside.pdf");
+        fs::write(&target, b"%PDF-1.4 test payload").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(PORT_FILE_NAME)).unwrap();
+
+        spool.scan();
+        spool.scan();
+
+        assert!(!spool.has_pending());
         let _ = fs::remove_dir_all(&dir);
     }
 

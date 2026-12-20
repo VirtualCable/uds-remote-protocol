@@ -41,7 +41,7 @@ docker run --rm \
     sh -c 'cargo build --locked --profile "$PROFILE" -p server --features "$FEATURES" --bins \
         && cargo build --locked --profile "$PROFILE" -p service --bins \
         && mkdir -p "target-linux/$PROFILE" \
-        && for bin in server login-probe udsrp-service; do \
+        && for bin in server login-probe udsrp-cups-backend udsrp-service; do \
              cp "/out/$OUT_DIR/$bin" "target-linux/$PROFILE/"; \
            done \
         && chown -R "$HOST_UID:$HOST_GID" target-linux'
