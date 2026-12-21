@@ -2,6 +2,7 @@
 // Copyright (c) 2026, Virtual Cable S.L.
 // All rights reserved.
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
+// Authors: Andres Schumann, aschumann at virtualcable dot es
 
 //! The ticket payload schema (protocol of ours, version 1).
 //!
@@ -121,7 +122,7 @@ pub struct VideoPolicy {
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)] // a switch bag
 pub struct ChannelPolicy {
-    /// Audio out (and in, when the endpoint exists).
+    /// Audio out. The microphone input has its own switch, `mic`.
     pub audio: bool,
     /// Clipboard bridge.
     pub clipboard: bool,
@@ -135,6 +136,8 @@ pub struct ChannelPolicy {
     pub printer: bool,
     /// The client may ask to lock the remote console (`LockRequest`).
     pub lock: bool,
+    /// Client microphone input ("UDS Mic" source), from "Enable Microphone".
+    pub mic: bool,
 }
 
 impl Default for ChannelPolicy {
@@ -147,19 +150,25 @@ impl Default for ChannelPolicy {
             webcam: false,
             printer: false,
             lock: false,
+            mic: false,
         }
     }
 }
 
 impl ChannelPolicy {
     /// Packs the switches into the service→agent wire bitmask
-    /// (`protocol::service_ipc::CHANNEL_*`). Webcam and lock travel their
-    /// own ways (`cam_sink`, `allow_lock`), so they are not in the mask.
+    /// (`protocol::service_ipc::CHANNEL_*`). Webcam, mic and lock travel their
+    /// own ways (`cam_sink`, `mic_sink`, `allow_lock`). Microphone implies audio
+    /// output: mic-only is deliberately normalized to audio+mic, never hidden mic.
     #[must_use]
     pub fn to_mask(self) -> u8 {
         use protocol::service_ipc as ipc;
         let mut mask = 0u8;
-        mask |= if self.audio { ipc::CHANNEL_AUDIO } else { 0 };
+        mask |= if self.audio || self.mic {
+            ipc::CHANNEL_AUDIO
+        } else {
+            0
+        };
         mask |= if self.clipboard {
             ipc::CHANNEL_CLIPBOARD
         } else {
@@ -356,12 +365,30 @@ mod tests {
             webcam: false,
             printer: true,
             lock: true, // lock travels as allow_lock, not in the mask
+            mic: true,  // mic travels as mic_sink, not in the mask
         };
         assert_eq!(
             policy.to_mask(),
             ipc::CHANNEL_AUDIO | ipc::CHANNEL_STORAGE | ipc::CHANNEL_PRINTER
         );
         assert_eq!(ChannelPolicy::default().to_mask(), ipc::CHANNELS_DEFAULT);
+    }
+
+    #[test]
+    fn microphone_implies_audio_and_all_off_is_an_empty_mask() {
+        let mic_only = ChannelPolicy {
+            audio: false,
+            mic: true,
+            ..ChannelPolicy::default()
+        };
+        assert_ne!(mic_only.to_mask() & protocol::service_ipc::CHANNEL_AUDIO, 0);
+
+        let all_off = ChannelPolicy {
+            audio: false,
+            clipboard: false,
+            ..ChannelPolicy::default()
+        };
+        assert_eq!(all_off.to_mask(), 0);
     }
 
     #[test]
@@ -384,6 +411,19 @@ mod tests {
         assert!(payload.credentials.is_none());
         assert!(payload.channels.audio);
         assert!(!payload.channels.smartcard);
+    }
+
+    #[test]
+    fn payload_mic_switch_is_independent_of_audio() {
+        let payload = TicketPayload::from_json(
+            r#"{"version": 1, "channels": {"audio": false, "mic": true}}"#,
+        )
+        .unwrap();
+        assert!(payload.channels.mic);
+        assert!(!payload.channels.audio);
+        let older =
+            TicketPayload::from_json(r#"{"version": 1, "channels": {"audio": true}}"#).unwrap();
+        assert!(!older.channels.mic);
     }
 
     #[test]

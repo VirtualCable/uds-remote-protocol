@@ -46,6 +46,7 @@ impl StandaloneProvider {
             webcam: false,
             printer: standalone.channels.printer,
             lock: standalone.channels.lock,
+            mic: false,
         };
         tracing::info!(smartcard = channels.smartcard, "standalone channel policy");
         let grant = SessionGrant {

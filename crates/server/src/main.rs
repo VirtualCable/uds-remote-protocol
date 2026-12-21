@@ -276,16 +276,12 @@ fn parse_args() -> Result<Args> {
             args.wallpaper_off = config.wallpaper_off;
             // Channel policy from the service (§18.78): mandatory switches —
             // a disabled channel never starts, whatever the client offers.
-            let channels = if config.channels == 0 {
-                protocol::service_ipc::CHANNELS_DEFAULT
-            } else {
-                config.channels
-            };
-            args.audio = channels & protocol::service_ipc::CHANNEL_AUDIO != 0;
-            args.clipboard = channels & protocol::service_ipc::CHANNEL_CLIPBOARD != 0;
-            args.storage = channels & protocol::service_ipc::CHANNEL_STORAGE != 0;
-            args.smartcard = channels & protocol::service_ipc::CHANNEL_SMARTCARD != 0;
-            if channels & protocol::service_ipc::CHANNEL_PRINTER == 0 {
+            let [audio, clipboard, storage, smartcard, printer] = channel_flags(config.channels);
+            args.audio = audio;
+            args.clipboard = clipboard;
+            args.storage = storage;
+            args.smartcard = smartcard;
+            if !printer {
                 args.printer_spool = None;
             }
             // [limits] via the service (§18.78); 0 keeps the defaults.
@@ -2433,6 +2429,16 @@ async fn setup_audio(
 /// sender that incoming `AUDIO_IN` payloads are forwarded to. Returns
 /// `None` — no announce, incoming packets dropped — when the sink is
 /// `null`, unknown, or the decoder cannot be built.
+fn channel_flags(mask: u8) -> [bool; 5] {
+    [
+        mask & protocol::service_ipc::CHANNEL_AUDIO != 0,
+        mask & protocol::service_ipc::CHANNEL_CLIPBOARD != 0,
+        mask & protocol::service_ipc::CHANNEL_STORAGE != 0,
+        mask & protocol::service_ipc::CHANNEL_SMARTCARD != 0,
+        mask & protocol::service_ipc::CHANNEL_PRINTER != 0,
+    ]
+}
+
 fn setup_mic(args: &Args) -> Option<std::sync::mpsc::SyncSender<Vec<u8>>> {
     if args.mic_sink == "null" {
         return None;
@@ -5096,6 +5102,22 @@ mod broker_preset_tests {
         assert_eq!(
             broker_preset_or_ladder("vp9-balanced".to_string()),
             "vp9-balanced"
+        );
+    }
+}
+
+#[cfg(test)]
+mod channel_policy_tests {
+    #[test]
+    fn an_empty_mask_disables_every_optional_channel() {
+        assert_eq!(super::channel_flags(0), [false; 5]);
+    }
+
+    #[test]
+    fn the_explicit_default_mask_only_enables_audio_and_clipboard() {
+        assert_eq!(
+            super::channel_flags(protocol::service_ipc::CHANNELS_DEFAULT),
+            [true, true, false, false, false]
         );
     }
 }

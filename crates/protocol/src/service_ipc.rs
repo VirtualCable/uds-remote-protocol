@@ -23,8 +23,8 @@
 //!          u16   adaptive-fps overrides ("k=v,..."; empty = disabled)
 //!          u16   stats CSV path (empty = telemetry to the log only)
 //!          u16   webcam sink ("null"/"" = off, "raw:PATH" = E2E file)
-//!          u16   audio-in sink ("null"/"" = off, "uds" = driver mic,
-//!                "wav:PATH" = E2E file)
+//!          u16   audio-in sink ("null"/"" = off, "uds" = Windows driver mic,
+//!                "pipewire" = Linux session mic, "wav:PATH" = E2E file)
 //!          u16   quality policy ("k=v,..."; empty = §12.5 defaults)
 //!          u16   encoder backend (""/"auto", "mf", "software")
 //!          u32   fixed resolution width  (0 = approach the client's mode)
@@ -34,7 +34,7 @@
 //!          u32   spool quota in MiB (0 = default 256; §18.78)
 //!          u32   clipboard text cap in KiB (0 = default 1024; §18.78)
 //!          u32   input events per second (0 = default 2000; §18.78)
-//!          u8    channel-switch bitmask (CHANNEL_*; 0 = CHANNELS_DEFAULT)
+//!          u8    channel-switch bitmask (CHANNEL_*; 0 = every channel off)
 //!          u8    handoff flag (0 = none, 1 = handoff block follows)
 //!          [u64  send_seq | u64 recv_seq |
 //!           u16 hello_len + Hello bytes |
@@ -43,9 +43,9 @@
 //!
 //! Pure format code only; both the service (Windows) and the agent use it.
 
-/// Current frame version. Bump on any layout change; the agent rejects
-/// mismatches (the service and agent ship together, so there is no compat).
-pub const AGENT_CONFIG_VERSION: u8 = 15;
+/// Current frame version. Bump on any layout or channel-semantics change; the
+/// agent rejects mismatches (service and agent ship together, no compat).
+pub const AGENT_CONFIG_VERSION: u8 = 16;
 
 /// Channel-switch bitmask carried in [`AgentConfig::channels`]: which
 /// optional channels the session offers (§18.78). Server-side policy is
@@ -136,9 +136,9 @@ pub struct AgentConfig {
     /// Webcam sink (§18.57): empty or "null" keeps webcam redirection off;
     /// "raw:PATH" records decoded frames for E2E verification.
     pub cam_sink: String,
-    /// Audio-in sink (§9.2): empty or "null" keeps the client microphone
-    /// off; "uds" feeds the udsaudio driver's virtual microphone, "wav:PATH"
-    /// records decoded PCM for E2E verification.
+    /// Audio-in sink (§9.2): empty or "null" keeps the client microphone off;
+    /// "uds" feeds the Windows udsaudio driver, "pipewire" feeds the Linux
+    /// session source, and "wav:PATH" records decoded PCM for E2E verification.
     pub mic_sink: String,
     /// Quality policy in compact `key=value,...` wire form (§18.69): the
     /// `[quality]` config section serialized (ceilings, floors, weights and
@@ -174,9 +174,10 @@ pub struct AgentConfig {
     /// never leave keys stuck.
     pub input_events_per_sec: u32,
     /// Channel-switch bitmask (`CHANNEL_*`): which optional channels the
-    /// session offers. 0 selects [`CHANNELS_DEFAULT`]. The broker ticket
-    /// payload (pq mode) or `[standalone.channels]` decides; the client
-    /// cannot override a disabled channel.
+    /// session offers. 0 disables every optional channel; callers wanting the
+    /// defaults must encode [`CHANNELS_DEFAULT`] explicitly. The broker ticket
+    /// payload (pq mode) or `[standalone.channels]` decides; the client cannot
+    /// override a disabled channel.
     pub channels: u8,
     /// Validated-connection handoff: when present, the agent must not bind
     /// its own listener; it rebuilds the connected socket and continues the

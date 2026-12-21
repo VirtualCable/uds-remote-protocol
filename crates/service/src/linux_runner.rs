@@ -40,7 +40,7 @@ use tracing::{info, warn};
 use transport::{EncryptedStream, TcpTransport, TransportError};
 
 use crate::broker::{
-    ConnectionProvider, PqProvider, SessionCredentials, SessionGrant, SessionStats,
+    ChannelPolicy, ConnectionProvider, PqProvider, SessionCredentials, SessionGrant, SessionStats,
     StandaloneProvider, pq_endpoint,
 };
 
@@ -106,6 +106,7 @@ const SECRETS_SHADOW_SERVICE: &str =
 /// Settings shared by every connection.
 struct Runner {
     provider: Arc<dyn ConnectionProvider>,
+    brokered: bool,
     bind: SocketAddr,
     spool_quota_mb: u32,
     clipboard_max_kb: u32,
@@ -829,6 +830,10 @@ fn load_runner(options: Options) -> Result<Runner> {
     let desktop = options.desktop;
     Ok(Runner {
         provider,
+        brokered: matches!(
+            config.connection_method,
+            server_config::ConnectionMethod::Pq
+        ),
         bind: config.bind,
         spool_quota_mb: config.limits.spool_quota_mb,
         clipboard_max_kb: config.limits.clipboard_max_kb,
@@ -868,6 +873,16 @@ fn accept_loop(runner: &Arc<Runner>) -> Result<()> {
         if let Err(err) = serve_connection(socket, peer, runner) {
             warn!(%peer, error = %format!("{err:#}"), "connection ended without a session");
         }
+    }
+}
+
+/// Mic sink for a session. Only brokered sessions with "Enable Microphone" get the
+/// "UDS Mic" source. Standalone sessions keep the empty sink here.
+fn mic_sink_for(brokered: bool, channels: ChannelPolicy) -> &'static str {
+    if brokered && channels.mic {
+        "pipewire"
+    } else {
+        ""
     }
 }
 
@@ -1038,7 +1053,7 @@ fn serve_connection(
         fps_adapt,
         stats_csv: String::new(),
         cam_sink: String::new(),
-        mic_sink: String::new(),
+        mic_sink: mic_sink_for(runner.brokered, channels).to_owned(),
         quality: runner.quality.clone(),
         encoder: String::new(),
         secure_event: String::new(),
@@ -2291,6 +2306,37 @@ unsafe fn place_descriptor(fd: libc::c_int, target: libc::c_int) -> libc::c_int 
         } else {
             libc::dup2(fd, target)
         }
+    }
+}
+
+#[cfg(test)]
+mod mic_sink_tests {
+    use super::*;
+
+    fn policy(audio: bool, mic: bool) -> ChannelPolicy {
+        ChannelPolicy {
+            audio,
+            mic,
+            ..ChannelPolicy::default()
+        }
+    }
+
+    #[test]
+    fn brokered_sessions_with_mic_get_the_uds_mic_source() {
+        assert_eq!(mic_sink_for(true, policy(false, true)), "pipewire");
+        assert_eq!(mic_sink_for(true, policy(true, true)), "pipewire");
+    }
+
+    #[test]
+    fn audio_alone_does_not_create_the_uds_mic_source() {
+        assert_eq!(mic_sink_for(true, policy(true, false)), "");
+    }
+
+    #[test]
+    fn no_mic_source_without_mic_or_outside_the_broker() {
+        assert_eq!(mic_sink_for(true, policy(false, false)), "");
+        assert_eq!(mic_sink_for(false, policy(false, true)), "");
+        assert_eq!(mic_sink_for(false, policy(true, true)), "");
     }
 }
 

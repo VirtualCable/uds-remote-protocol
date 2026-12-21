@@ -16,11 +16,11 @@
 //!
 //! The thread is paced at the announced frame duration (absolute pacing,
 //! like every other audio stage), so PLC ticks even when no packets arrive.
-//! The [`MicSink`] trait is the stability seam (§9.2): today [`NullSink`]
-//! (defensive discard) and [`WavSink`] (deterministic E2E verification
-//! without audio hardware); a Windows virtual-mic driver sink and a Linux
-//! PipeWire/Pulse sink plug in here later — explicitly out of scope for the
-//! PoC.
+//! The [`MicSink`] trait is the stability seam (§9.2). Implementations:
+//! [`NullSink`] (defensive discard), [`WavSink`] (deterministic E2E
+//! verification without audio hardware), `mic_pipewire::PipeWireMicSink`
+//! (Linux: the "UDS Mic" source) and `mic_uds::UdsMicSink` (Windows: the
+//! udsaudio driver's mic ring).
 //!
 //! No DTX upstream: the client sends every frame (the `opus-voice` preset at
 //! 32 kbps is cheap); sender-side silence suppression is a future refinement.
