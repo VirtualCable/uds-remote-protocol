@@ -233,6 +233,7 @@ fn load_standalone(
             webcam: false,
             printer: standalone.channels.printer,
             lock: standalone.channels.lock,
+            mic: false,
         }
         .to_mask(),
         wallpaper_off: standalone.wallpaper_off,
