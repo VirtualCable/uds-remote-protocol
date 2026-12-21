@@ -158,12 +158,17 @@ impl Default for ChannelPolicy {
 impl ChannelPolicy {
     /// Packs the switches into the service→agent wire bitmask
     /// (`protocol::service_ipc::CHANNEL_*`). Webcam, mic and lock travel their
-    /// own ways (`cam_sink`, `mic_sink`, `allow_lock`), so they are not in the mask.
+    /// own ways (`cam_sink`, `mic_sink`, `allow_lock`). Microphone implies audio
+    /// output: mic-only is deliberately normalized to audio+mic, never hidden mic.
     #[must_use]
     pub fn to_mask(self) -> u8 {
         use protocol::service_ipc as ipc;
         let mut mask = 0u8;
-        mask |= if self.audio { ipc::CHANNEL_AUDIO } else { 0 };
+        mask |= if self.audio || self.mic {
+            ipc::CHANNEL_AUDIO
+        } else {
+            0
+        };
         mask |= if self.clipboard {
             ipc::CHANNEL_CLIPBOARD
         } else {
@@ -367,6 +372,23 @@ mod tests {
             ipc::CHANNEL_AUDIO | ipc::CHANNEL_STORAGE | ipc::CHANNEL_PRINTER
         );
         assert_eq!(ChannelPolicy::default().to_mask(), ipc::CHANNELS_DEFAULT);
+    }
+
+    #[test]
+    fn microphone_implies_audio_and_all_off_is_an_empty_mask() {
+        let mic_only = ChannelPolicy {
+            audio: false,
+            mic: true,
+            ..ChannelPolicy::default()
+        };
+        assert_ne!(mic_only.to_mask() & protocol::service_ipc::CHANNEL_AUDIO, 0);
+
+        let all_off = ChannelPolicy {
+            audio: false,
+            clipboard: false,
+            ..ChannelPolicy::default()
+        };
+        assert_eq!(all_off.to_mask(), 0);
     }
 
     #[test]
